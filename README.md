@@ -7,15 +7,15 @@
 <a id="english"></a>
 # English
 
-An emulator for the SEGA MarkIII / Master System using ESP32 and the **FabGL** library (Work in Progress). It supports VGA output, PS/2 keyboards, and serial connection for external controllers.
+An emulator for the SEGA MarkIII / Master System using ESP32 and the **FabGL** library. It supports VGA output, PS/2 keyboards, and serial connection for external controllers.
 
 ## 📝 Overview
 
 The goal of this project is to build a "comfortable SEGA MarkIII environment" within the resource constraints of the ESP32.
 - **Frame Rate**: 60 FPS (59.94 Hz, every frame rendered)
-- **Sound**: PSG and the FM Sound Unit (YM2413). Output rate 32768 Hz (`SOUND_RATE` near the top of `MarkIII.ino`; 16384 = the FabGL default used before).
+- **Sound**: PSG and the FM Sound Unit (YM2413).
 - **Audio Limitations**:
-  - The FM sound source (YM2413) is computed once per output sample without band limiting, so its high frequencies (especially the rhythm section) differ from the real chip.
+  - The reproducibility of the FM sound source (especially the rhythm section) is low due to FabGL's sampling rate constraints.
   - Titles using PSG sampling playback also suffer from lower audio fidelity for the same reason.
 
 > ⚠️ **Notice Regarding Development & Licenses**
@@ -73,7 +73,6 @@ The `SAVE` folder is created automatically when the first save is written.
 At power-on the ROM selector lists the `.sms` / `.sg` files in `/SMS/ROM`.
 - **Keyboard**: Up/Down = select, Enter (or Z / X) = start the ROM or open the folder. Folders are shown as "name/" in **light blue**, the selected item in **yellow**; choose ".." to go up.
 - **1P controller**: Up/Down = select, button 1 or 2 = start / open.
-- **Button layout**: each Enter (or button 1 / 2) on the top row of the list (BUTTON 1 2 = …) swaps buttons 1 and 2 of both controllers and the keyboard Z / X. It is saved to `/SMS/PAD.CFG` on the SD card.
 - **Machine to start next** (only with EmuLauncher's two files, see Build Settings): TAB or controller button C (button 3) changes it; it takes effect at the next power-on or reset.
 
 ---
@@ -152,15 +151,15 @@ IN NO EVENT SHALL FABRIZIO DI VITTORIO, MARAT FAYZULLIN, DAVID LATHAM, MITSUTAKA
 <a id="日本語"></a>
 # 日本語
 
-ESP32と**FabGL**ライブラリを使用した、セガ・マークIII（Master System）のエミュレータです（現在開発中）。VGA出力およびPS/2キーボード、シリアル接続による外部コントローラーに対応しています。
+ESP32と**FabGL**ライブラリを使用した、セガ・マークIII（Master System）のエミュレータです。VGA出力およびPS/2キーボード、シリアル接続による外部コントローラーに対応しています。
 
 ## 📝 概要
 
 本プロジェクトは、ESP32のリソース制約の中で「快適に動作するセガ・マークIII環境」を構築することを目的としています。
 - **フレームレート**: 60FPS（59.94Hz、全フレーム描画）
-- **サウンド**: PSG と FMサウンドユニット（YM2413）。出力は 32768Hz（`MarkIII.ino` の先頭近くの `SOUND_RATE`。16384 にすると以前の FabGL の標準と同じ）。
+- **サウンド**: PSG と FMサウンドユニット（YM2413）。
 - **サウンドに関する注意点**:
-  - FM音源（YM2413）は出力の 1 サンプルごとに 1 回、帯域制限なしで作るため、高い音（特にリズムセクション）は実機と違います。
+  - FM音源（特にリズムセクション）は、FabGLのサンプリングレートの制約により再現度が低くなっています。
   - PSGでサンプリング再生を行っているタイトルについても、同様の理由で再現度が低くなります。
 
 > ⚠️ **開発・ライセンスに関するご注意**
@@ -218,7 +217,6 @@ MicroSDカードのルートに `/SMS` フォルダを作り、ゲームROMを `
 電源を入れると、`/SMS/ROM` の `.sms` / `.sg` ファイルの一覧が出ます。
 - **キーボード**: ↑↓ = 選択、Enter（または Z / X）= そのROMで起動、またはフォルダに入る。フォルダは「名前/」で **水色**、選んでいる項目は **黄色** で表示します。「..」で1つ上へ戻ります。
 - **1P のコントローラ**: ↑↓ = 選択、ボタン1 か 2 = 起動 / フォルダに入る。
-- **ボタンの配置**: 一覧のいちばん上の行(BUTTON 1 2 = …)で Enter(またはボタン1 か 2)を押すたびに、両方のコントローラのボタン1・2 とキーボードの Z / X が入れ替わります。SD の `/SMS/PAD.CFG` に保存されます。
 - **次に起動する機種**（EmuLauncher の 2 つのファイルを置いたときだけ。ビルド設定を参照）: TAB かコントローラの C ボタン（ボタン3）で変わり、電源を入れ直すかリセットすると切り替わります。
 
 ---

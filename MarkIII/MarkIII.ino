@@ -1,5 +1,5 @@
 /* ============================================================================
- *  Sega Mark III / Master System Emulator for ESP32 (Work in Progress)
+ *  Sega Mark III / Master System Emulator for ESP32
  * ============================================================================
  *
  * [ Credits & Acknowledgments ]
@@ -26,7 +26,7 @@
  *  OF THIS SOFTWARE. USE AT YOUR OWN RISK.
  *
  * [ Important Notes ]
- *  - This project is under development and may contain bugs or redundant code.
+ *  - This project may contain bugs or redundant code.
  *  - Subject to the license policies of FabGL, Marat Fayzullin (fMSX License; the VDP section),
  *    Mitsutaka Okazaki (MIT License) and z80core (MIT License).
  * ============================================================================
@@ -34,7 +34,7 @@
 
 /* Japanese
  * ============================================================================
- *  Sega Mark III / Master System Emulator for ESP32 (Work in Progress)
+ *  Sega Mark III / Master System Emulator for ESP32
  * ============================================================================
  *
  * 【クレジットと謝辞】
@@ -61,7 +61,7 @@
  *  利用者の責任において使用してください。
  *
  * 【注意事項】
- *  - 本プロジェクトは開発中であり、不具合や最適化不足なコードが含まれる場合があります。
+ *  - 本プロジェクトには、不具合や最適化不足なコードが含まれる場合があります。
  *  - 本ソフトウェア内の各コアのライセンスは、FabGL、Marat Fayzullin氏 (fMSX License。VDP セクション)、
  *    Mitsutaka Okazaki氏 (MIT License)、z80core (MIT License) の各ポリシーに従います。
  * ============================================================================
