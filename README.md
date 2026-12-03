@@ -10,6 +10,8 @@
 An emulator for the SEGA MarkIII / Master System using ESP32 and the **FabGL** library (VGA output, PS/2 keyboard, external controllers on the serial port). 60 FPS, PSG and the FM Sound Unit (YM2413).
 Technical notes (sound, controller protocol) are in `TECHNICAL.md`.
 
+[![ESP32 + FabGL + TTGO VGA32 + SMS = El Viento!](https://img.youtube.com/vi/4cUE6SEUGLs/0.jpg)](https://www.youtube.com/watch?v=4cUE6SEUGLs&t=27s)
+
 > ⚠️ **Notice Regarding Development & Licenses**
 >
 > Most of the main source code is built and modified based on AI-generated code. Therefore, the developer does not completely grasp all internal logic and cannot answer detailed questions regarding source code specifications. Thank you for your understanding.
@@ -63,6 +65,8 @@ IN NO EVENT SHALL FABRIZIO DI VITTORIO, MARAT FAYZULLIN, DAVID LATHAM, MITSUTAKA
 
 ESP32と**FabGL**ライブラリを使用した、セガ・マークIII（Master System）のエミュレータです（VGA出力、PS/2キーボード、シリアル接続の外部コントローラー）。60FPS、PSG と FMサウンドユニット（YM2413）に対応しています。
 技術的な説明（音、コントローラーの通信）は `TECHNICAL.md` にあります。
+
+[![ESP32 + FabGL + TTGO VGA32 + SMS = El Viento!](https://img.youtube.com/vi/4cUE6SEUGLs/0.jpg)](https://www.youtube.com/watch?v=4cUE6SEUGLs&t=27s)
 
 > ⚠️ **開発・ライセンスに関するご注意**
 >
