@@ -81,6 +81,7 @@
 #define EMU_SWITCH 0
 #endif
 #include <fabgl.h>
+#include "emu_settings.h"
 #include <vector>
 #include "soc/rtc_wdt.h"
 #include "esp_task_wdt.h"
@@ -1005,7 +1006,6 @@ void loadStateFromSD() {
 uint8_t kbdJoyState = 0x3F;
 
 #define PAD_FILE SD_ROOT "/PAD.CFG"
-static const char PAD_ROW[] = "\x01PAD";
 static bool padSwap = false;
 static inline uint8_t padSwapBits(uint8_t v) {
   return padSwap ? (uint8_t)((v & 0xCF) | ((v & 0x10) << 1) | ((v & 0x20) >> 1)) : v;
@@ -1023,7 +1023,7 @@ static void savePadLayout() {
   f.write((uint8_t)(padSwap ? '2' : '1'));
   f.close();
 }
-static const char *padLayoutLabel() { return padSwap ? "BUTTON 1 2 = 2 1  (ENTER: CHANGE)" : "BUTTON 1 2 = 1 2  (ENTER: CHANGE)"; }
+static const char *padLayoutLabel() { return padSwap ? "1 2 = 2 1" : "1 2 = 1 2"; }
 char msgBuf[32];
 void updateKeyboard() {
   static bool isBreak = false;
@@ -1262,8 +1262,6 @@ void listROMs() {
 
   if (current_dir != SD_ROOT "/ROM" && current_dir != SD_ROOT "/ROM/") {
     romFiles.push_back("..");
-  } else {
-    romFiles.push_back(PAD_ROW);
   }
 
   File dir = SD.open(current_dir.c_str());
@@ -1294,55 +1292,36 @@ void listROMs() {
 
 #if EMU_SWITCH
 static int emuNext = -1;
-static void drawEmuNextLine() {
-  char m[48], line[64];
-  emuNextLabel(emuNext, "MARKIII", m, sizeof(m));
-  snprintf(line, sizeof(line), "TAB/C: NEXT = %s", m);
-  canvas->setBrushColor(RGB888(0, 0, 85));
-  canvas->fillRectangle(10, 190, 319, 199);
-  canvas->setPenColor(RGB888(85, 255, 255));
-  canvas->drawText(20, 191, line);
-}
 #endif
 
-void selectRomMenu() {
-  current_dir = SD_ROOT "/ROM";
-#if EMU_SWITCH
-  emuNext = emuNextInit("MARKIII");
-#endif
-  loadPadLayout();
+bool selectRomMenu() {
   listROMs();
 
-  if (romFiles.empty() || (romFiles.size() == 1 && romFiles[0] == PAD_ROW)) {
-    canvas->setBrushColor(RGB888(0, 0, 85));
-    canvas->clear();
-    canvas->setPenColor(RGB888(255, 255, 255));
-    canvas->drawText(64, 90, "NO .SMS OR .SG FILES FOUND IN /ROM");
-    canvas->swapBuffers();
+  if (romFiles.empty()) {
     Serial.println("No ROM files found in /ROM/");
-    return;
+    return false;
   }
 
   auto kbd = PS2Controller.keyboard();
   auto penFor = [&](int idx, bool sel) {
     const String &s = romFiles[idx];
     if (sel) canvas->setPenColor(RGB888(255, 255, 85));
-    else if (s == PAD_ROW) canvas->setPenColor(RGB888(85, 255, 85));
     else if (s == ".." || s.endsWith("/")) canvas->setPenColor(RGB888(85, 255, 255));
     else canvas->setPenColor(RGB888(255, 255, 255));
   };
-  auto rowText = [&](int idx) { return romFiles[idx] == PAD_ROW ? padLayoutLabel() : romFiles[idx].c_str(); };
-  auto firstRow = [&]() { return (romFiles.size() > 1 && romFiles[0] == PAD_ROW) ? 1 : 0; };
-  int cursor = firstRow();
+  auto rowText = [&](int idx) { return romFiles[idx].c_str(); };
+  int cursor = 0;
   int prevCursor = 0;
   int topIndex = 0;
   int prevTopIndex = -1;
   const int maxRows = 18;
-  bool selected = false;
+  bool selected = false, cancelled = false;
+  bool selHeld = true;
+  bool joyC = false, joyCHeld = true;
   bool needRedrawAll = true;
   bool needClear = true;
 
-  while (!selected) {
+  while (!selected && !cancelled) {
     if (cursor < topIndex) topIndex = cursor;
     if (cursor >= topIndex + maxRows) topIndex = cursor - maxRows + 1;
 
@@ -1357,9 +1336,8 @@ void selectRomMenu() {
         canvas->clear();
         canvas->setPenColor(RGB888(255, 255, 255));
         canvas->drawText(40, 5, "--- SEGA MARK3 ROM SELECTOR ---");
-#if EMU_SWITCH
-        drawEmuNextLine();
-#endif
+        canvas->setPenColor(RGB888(85, 255, 255));
+        canvas->drawText(20, 191, "ENTER:OK  ESC:BACK  (JOY: 1/2=OK C=BACK)");
         needClear = false;
       }
 
@@ -1419,13 +1397,9 @@ void selectRomMenu() {
         } else if (sc == 0x1A || sc == 0x22 || sc == 0x5A) {
           doSelect = true;
           keyPressed = true;
-#if EMU_SWITCH
-        } else if (sc == 0x0D) {
-          emuNext = emuNextCycle(emuNext, "MARKIII");
-          drawEmuNextLine();
-          canvas->swapBuffers();
+        } else if (sc == 0x76) {
+          cancelled = true;
           keyPressed = true;
-#endif
         }
       }
       isBreak = false;
@@ -1434,29 +1408,15 @@ void selectRomMenu() {
 
     if (!keyPressed && !selected) {
       sms_joy_state_a = 0x3F;
-#if EMU_SWITCH
-      static bool joyC = false, joyCHeld = false;
-#endif
       while (Serial1.available() > 0) {
         uint8_t joy_bits = Serial1.read();
         if (joy_bits & 0x80) sms_joy_state_b = joy_bits & 0x3F;
-#if EMU_SWITCH
         else { sms_joy_state_a = joy_bits & 0x3F; joyC = !(joy_bits & 0x40); }
-#else
-        else sms_joy_state_a = joy_bits & 0x3F;
-#endif
       }
-#if EMU_SWITCH
-      if (joyC && !joyCHeld) {
-        emuNext = emuNextCycle(emuNext, "MARKIII");
-        drawEmuNextLine();
-        canvas->swapBuffers();
-      }
+      if (joyC && !joyCHeld) cancelled = true;
       joyCHeld = joyC;
-#endif
 
       uint8_t ctrlPressed = ~sms_joy_state_a & 0x3F;
-      static bool selHeld = true;
       const bool selBtn = (ctrlPressed & ((1 << 4) | (1 << 5))) != 0;
       if (ctrlPressed & (1 << 0)) {
         if (cursor > 0) cursor--;
@@ -1471,11 +1431,7 @@ void selectRomMenu() {
     if (doSelect) {
       String chosen = romFiles[cursor];
 
-      if (chosen == PAD_ROW) {
-        padSwap = !padSwap;
-        savePadLayout();
-        needRedrawAll = true;
-      } else if (chosen == "..") {
+      if (chosen == "..") {
         int lastSlash = current_dir.lastIndexOf('/');
         if (lastSlash > 0) {
           current_dir = current_dir.substring(0, lastSlash);
@@ -1483,7 +1439,7 @@ void selectRomMenu() {
           current_dir = SD_ROOT "/ROM";
         }
         listROMs();
-        cursor = firstRow(); prevCursor = cursor; topIndex = 0; prevTopIndex = -1; needRedrawAll = true; needClear = true;
+        cursor = 0; prevCursor = 0; topIndex = 0; prevTopIndex = -1; needRedrawAll = true; needClear = true;
       } else if (chosen.endsWith("/")) {
         String folderName = chosen.substring(0, chosen.length() - 1);
         if (current_dir.endsWith("/")) current_dir += folderName;
@@ -1516,6 +1472,145 @@ void selectRomMenu() {
   }
   kbdJoyState = 0x3F;
 
+  canvas->setBrushColor(RGB888(0, 0, 0));
+  canvas->clear();
+  canvas->swapBuffers();
+  canvas->clear();
+  return selected;
+}
+
+static const int MENU_SD = 2;
+#if EMU_SWITCH
+static const int MENU_NEXT = 3, MENU_RUN = 4;
+#else
+static const int MENU_RUN = 3;
+#endif
+
+void bootMenu() {
+  auto kbd = PS2Controller.keyboard();
+  const int NITEMS = MENU_RUN + 1, X0 = 16, Y0 = 40, DY = 14;
+  loadPadLayout();
+#if EMU_SWITCH
+  emuNext = emuNextInit("MARKIII");
+#endif
+  int pos = 0;
+  const char *msg = nullptr;
+  bool isBreak = false, full = true;
+  uint8_t padPrev = 0x7F;
+  uint32_t padRx = millis();
+  uint8_t pad = 0x7F;
+  char shown[MENU_RUN + 3][52];
+  for (;;) {
+    if (full) {
+      canvas->setBrushColor(RGB888(0, 0, 85));
+      canvas->clear();
+      canvas->setPenColor(RGB888(255, 255, 255));
+      canvas->drawText(X0, 12, "SEGA MARK III  BOOT MENU");
+      memset(shown, 0, sizeof(shown));
+      full = false;
+    }
+    for (int i = 0; i < NITEMS; i++) {
+      char line[48];
+      if (i == 0) {
+        String name = selectedRom.substring(selectedRom.lastIndexOf('/') + 1);
+        if (name.length() > 25) name = name.substring(0, 24) + "~";
+        snprintf(line, sizeof(line), "ROM     : %s", name.c_str());
+      } else if (i == 1) {
+        snprintf(line, sizeof(line), "Buttons : %s", padLayoutLabel());
+      } else if (i == MENU_SD) {
+        char m[26];
+        emuSdLabel(m, sizeof(m));
+        snprintf(line, sizeof(line), "SD      : %s", m);
+#if EMU_SWITCH
+      } else if (i == MENU_NEXT) {
+        char m[26];
+        emuNextLabel(emuNext, "MARKIII", m, sizeof(m));
+        snprintf(line, sizeof(line), "Next    : %s", m);
+#endif
+      } else {
+        snprintf(line, sizeof(line), "Run");
+      }
+      char s[52];
+      snprintf(s, sizeof(s), "%c%s", i == pos ? 'S' : 'N', line);
+      if (strcmp(s, shown[i]) == 0) continue;
+      strcpy(shown[i], s);
+      const int y = Y0 + i * DY;
+      canvas->setBrushColor(i == pos ? RGB888(255, 255, 255) : RGB888(0, 0, 85));
+      canvas->fillRectangle(X0 - 4, y - 3, 307, y + 9);
+      canvas->setPenColor(i == pos ? RGB888(0, 0, 85) : RGB888(255, 255, 255));
+      canvas->drawText(X0, y, line);
+    }
+    const char *help =
+      pos == MENU_SD ? "LEFT/RIGHT:CHANGE (AFTER RESET)" :
+#if EMU_SWITCH
+      pos == MENU_NEXT ? "LEFT/RIGHT:SELECT ENTER:DECIDE" :
+#endif
+      "UP/DOWN:SELECT ENTER:CHANGE/RUN";
+    const char *texts[2] = { help, msg ? msg : "" };
+    for (int k = 0; k < 2; k++) {
+      if (strcmp(texts[k], shown[NITEMS + k]) == 0) continue;
+      snprintf(shown[NITEMS + k], sizeof(shown[0]), "%s", texts[k]);
+      const int y = k ? 200 - 20 : 200 - 34;
+      canvas->setBrushColor(RGB888(0, 0, 85));
+      canvas->fillRectangle(0, y - 1, 319, y + 8);
+      canvas->setPenColor(k ? RGB888(255, 85, 85) : RGB888(85, 255, 255));
+      canvas->drawText(X0, y, texts[k]);
+    }
+    canvas->swapBuffers();
+
+    bool redraw = false;
+    while (!redraw) {
+      int sc = 0;
+      if (kbd && kbd->scancodeAvailable()) {
+        sc = kbd->getNextScancode(0);
+        if (sc == 0xF0) { isBreak = true; continue; }
+        if (sc == 0xE0) continue;
+        if (isBreak) { isBreak = false; continue; }
+      } else {
+        while (Serial1.available() > 0) {
+          const uint8_t b = Serial1.read();
+          if (!(b & 0x80)) { pad = b & 0x7F; padRx = millis(); }
+        }
+        if (millis() - padRx > 200) pad = 0x7F;
+        const uint8_t pressed = (uint8_t)~pad & 0x7F, edge = pressed & ~padPrev;
+        padPrev = pressed;
+        if (edge & 0x01) sc = 0x75;
+        else if (edge & 0x02) sc = 0x72;
+        else if (edge & 0x04) sc = 0x6B;
+        else if (edge & 0x08) sc = 0x74;
+        else if (edge & 0x30) sc = 0x5A;
+      }
+      if (!sc) { delay(10); continue; }
+      if (sc == 0x75) { pos = (pos + NITEMS - 1) % NITEMS; redraw = true; }
+      else if (sc == 0x72) { pos = (pos + 1) % NITEMS; redraw = true; }
+      else if (pos == MENU_SD && sc == 0x6B) { emuSdStep(-1); redraw = true; }
+      else if (pos == MENU_SD && (sc == 0x74 || sc == 0x5A || sc == 0x1A || sc == 0x22)) { emuSdStep(1); redraw = true; }
+#if EMU_SWITCH
+      else if (pos == MENU_NEXT && sc == 0x6B) { emuNext = emuNextStep(emuNext, -1, "MARKIII"); redraw = true; }
+      else if (pos == MENU_NEXT && sc == 0x74) { emuNext = emuNextStep(emuNext, 1, "MARKIII"); redraw = true; }
+      else if (sc == 0x5A && pos == MENU_NEXT) { msg = emuNextCommit(emuNext) ? nullptr : "NEXT.TXT WRITE ERROR"; redraw = true; }
+#endif
+      else if ((sc == 0x5A || sc == 0x1A || sc == 0x22) && pos == 0) {
+        msg = selectRomMenu() ? nullptr : romFiles.empty() ? "NO .SMS OR .SG FILES IN " SD_ROOT "/ROM" : nullptr;
+        if (selectedRom != "") pos = MENU_RUN;
+        padPrev = 0x7F;
+        redraw = full = true;
+      } else if ((sc == 0x5A || sc == 0x1A || sc == 0x22) && pos == 1) {
+        padSwap = !padSwap;
+        savePadLayout();
+        redraw = true;
+      } else if ((sc == 0x5A || sc == 0x1A || sc == 0x22) && pos == MENU_RUN) {
+        if (selectedRom != "") break;
+        msg = "SELECT A ROM FIRST";
+        redraw = true;
+      }
+    }
+    if (!redraw) break;
+  }
+  if (kbd) {
+    while (kbd->getNextScancode(0) != -1) delay(100);
+  }
+  kbdJoyState = 0x3F;
   canvas->setBrushColor(RGB888(0, 0, 0));
   canvas->clear();
   canvas->swapBuffers();
@@ -1745,13 +1840,16 @@ void setup() {
   psgGen.enable(true);
   initSCCPresets();
 
-  SPI.begin(SD_SCLK, SD_MISO, SD_MOSI, SD_CS);
+  emuSdLoad(SD_SCLK, SD_MISO, SD_MOSI, SD_CS);
+  SPI.begin(emuSd.sclk, emuSd.miso, emuSd.mosi, emuSd.cs);
 
-  if (SD.begin(SD_CS, SPI, 40000000)) {
+  const bool sdOK = SD.begin(emuSd.cs, SPI, 40000000);
+  if (!sdOK) emuSdFailCanvas(canvas, PS2Controller.keyboard(), 320);
+  if (sdOK) {
 #if EMU_SWITCH
     emuSwitchCheck("MARKIII");
 #endif
-    selectRomMenu();
+    bootMenu();
 
     if (selectedRom != "") {
       File romFile = SD.open(selectedRom.c_str());

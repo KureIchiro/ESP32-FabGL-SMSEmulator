@@ -10,8 +10,6 @@
 An emulator for the SEGA MarkIII / Master System using ESP32 and the **FabGL** library (VGA output, PS/2 keyboard, external controllers on the serial port). 60 FPS, PSG and the FM Sound Unit (YM2413).
 Technical notes (sound, controller protocol) are in `TECHNICAL.md`.
 
-[![ESP32 + FabGL + TTGO VGA32 + SMS = El Viento!](https://img.youtube.com/vi/4cUE6SEUGLs/0.jpg)](https://www.youtube.com/watch?v=4cUE6SEUGLs&t=27s)
-
 > ⚠️ **Notice Regarding Development & Licenses**
 >
 > Most of the main source code is built and modified based on AI-generated code. Therefore, the developer does not completely grasp all internal logic and cannot answer detailed questions regarding source code specifications. Thank you for your understanding.
@@ -34,7 +32,7 @@ Each core within this software complies with the policies of FabGL, Marat Fayzul
 - **Board Manager**: ESP32 by Espressif Systems (**v2.0.5 Recommended**). **Library**: FabGL v1.0.9. **Board**: `ESP32 Dev Module`.
 - **PSRAM** (ON = `"Enabled"`, OFF = `"Disabled"`): With PSRAM ON, a software workaround for the chip errata is built in, and the speed drops by about 20%. With PSRAM OFF, the sketch enables PSRAM by itself without the workaround; this needs an ESP32 of chip revision 3 or later, so on other revisions a PSRAM OFF build does not start. This project already reaches 60 FPS with PSRAM ON, so there is no clear benefit in turning it OFF.
 - **Partition Scheme**: `"Default 4MB with SPIFFS"` or similar.
-- **SD card pins** (near the top of the `.ino`): enable the block for your board (TTGO VGA32 = default, ORANGE ESPer, Switch Science FabGL board). On the FabGL board, add jumpers 16 → 35 and 17 → 2.
+- **SD card pins**: choose MISO / MOSI with the boot menu item `SD` (MISO 2 / MOSI 12 = TTGO VGA32 and similar boards, MISO 35 / MOSI 12 = ORANGE ESPer and similar, MISO 35 / MOSI 2 = Switch Science FabGL board and similar; SCLK 14 and CS 13 on all). The choice is kept in the ESP32 (NVS, shared by all machines) and used from the next reset. If the SD card cannot be read, a pin selection screen appears (keyboard: Left/Right, Enter = save and restart). Until pins are chosen, the pins near the top of the `.ino` are used (TTGO VGA32). On the FabGL board, add jumpers 16 → 35 and 17 → 2.
 - **EmuLauncher** (optional): copy `emu_switch.h` and `partitions.csv` from the `EmuLauncher` folder into this sketch folder (see `EmuLauncher/README.md`).
 
 ## 📂 SD Card
@@ -46,10 +44,11 @@ Each core within this software complies with the policies of FabGL, Marat Fayzul
 
 ## 🕹️ Controls
 
-- **ROM selector**: Up/Down = select, Enter (or Z / X, controller button 1 / 2) = start / open folder, ".." = up. The top row swaps buttons 1 and 2. TAB (controller button 3) = machine to start next (EmuLauncher only).
+- **Boot menu**: ROM (opens the ROM selector), Buttons (1 2 / 2 1), SD (SD card pins), Next (machine to start next, EmuLauncher only: Left/Right = choose, Enter = decide), Run. Up/Down = select, Enter (or Z / X) = change / run; controller 1 works too (up/down, left/right, button 1 / 2 = Enter).
+- **ROM selector**: Up/Down = select, Enter (or Z / X, controller button 1 / 2) = choose / open folder, ".." = up, ESC (controller button 3) = back to the menu.
 - **Keyboard as controller 1**: cursor keys = directions, **Z** = button 1, **X** = button 2.
 - **Controllers**: Atari-type joysticks through the joystick converter of this collection (serial on `IO39`), ports 1 and 2. Button 3 = PAUSE; buttons 1 + 2 + 3 together = reset.
-- **`[F12]`**: Pause / Resume (the PAUSE button). **`[Shift] + [F12]`**: reset (back to the ROM selector).
+- **`[F12]`**: Pause / Resume (the PAUSE button). **`[Shift] + [F12]`**: reset (back to the boot menu).
 - **SRAM**: saved automatically (slot 0, like the battery). `[Shift] + [F10]` / `[Shift] + [F9]` = save a copy to slot 1 / 2, `[F10]` / `[F9]` = load it; `[F11]` / `[Shift] + [F11]` = load / save slot 0.
 - **States**: `[Shift] + [F6]` / `[F6]` = save / load (PSRAM, lost at power-off). `[Shift] + [F5]` / `[F5]` = write the PSRAM state to the SD card / read it back (then press `[F6]`).
 - **`[F8]`**: PSG→SCC on / off. **`[Shift] + [F8]`**: horizontal sprite limit off / on (less flicker in some games).
@@ -65,8 +64,6 @@ IN NO EVENT SHALL FABRIZIO DI VITTORIO, MARAT FAYZULLIN, DAVID LATHAM, MITSUTAKA
 
 ESP32と**FabGL**ライブラリを使用した、セガ・マークIII（Master System）のエミュレータです（VGA出力、PS/2キーボード、シリアル接続の外部コントローラー）。60FPS、PSG と FMサウンドユニット（YM2413）に対応しています。
 技術的な説明（音、コントローラーの通信）は `TECHNICAL.md` にあります。
-
-[![ESP32 + FabGL + TTGO VGA32 + SMS = El Viento!](https://img.youtube.com/vi/4cUE6SEUGLs/0.jpg)](https://www.youtube.com/watch?v=4cUE6SEUGLs&t=27s)
 
 > ⚠️ **開発・ライセンスに関するご注意**
 >
@@ -90,7 +87,7 @@ ESP32と**FabGL**ライブラリを使用した、セガ・マークIII（Master
 - **ボードマネージャ**: ESP32 by Espressif Systems (**v2.0.5 推奨**)。**ライブラリ**: FabGL v1.0.9。**ボード**: `ESP32 Dev Module`。
 - **PSRAM**（ON = `"Enabled"`、OFF = `"Disabled"`）: PSRAMをONにするとソフトでのエラッタ対策が入り、20%程度速度が低下します。PSRAMをOFFにするとソフトでPSRAMを有効にし、エラッタ対策は入りません。但し、ESP32のリビジョンが3以降でないと不具合が発生するため、それ以外のリビジョンでは起動しなくしてあります。本プロジェクトではPSRAMをONにしても60FPSを達成している為、OFFにするメリットは明確にはありません。
 - **Partition Scheme**: `"Default 4MB with SPIFFS"` またはそれに準ずるもの。
-- **SD カードのピン**（`.ino` の先頭近く）: 使うボード（TTGO VGA32 = 既定、ORANGE ESPer、スイッチサイエンスの FabGL 開発ボード）のブロックを有効にしてください。FabGL 開発ボードでは 16 → 35、17 → 2 にジャンパしてください。
+- **SD カードのピン**: 起動メニューの「SD」で MISO / MOSI のピン番号を選びます（MISO 2・MOSI 12 = TTGO VGA32 など、MISO 35・MOSI 12 = ORANGE ESPer など、MISO 35・MOSI 2 = スイッチサイエンスの FabGL 開発ボードなど。SCLK 14・CS 13 は共通）。ESP32 の中（NVS。全機種共通）に保存し、次のリセットから使います。SD カードが読めないときはピンを選ぶ画面が出ます（キーボードの ←→、Enter = 保存して再起動）。選ぶまでは `.ino` の先頭近くのピン（TTGO VGA32）を使います。FabGL 開発ボードでは 16 → 35、17 → 2 にジャンパしてください。
 - **EmuLauncher**（使うときだけ）: `EmuLauncher` のフォルダの `emu_switch.h` と `partitions.csv` を、このスケッチのフォルダにコピーします（`EmuLauncher/README.md`）。
 
 ## 📂 SDカード
@@ -102,10 +99,11 @@ ESP32と**FabGL**ライブラリを使用した、セガ・マークIII（Master
 
 ## 🕹️ 操作
 
-- **ROMの選択**: ↑↓ = 選択、Enter（または Z / X、コントローラのボタン1 / 2）= 起動 / フォルダに入る、「..」= 上へ。いちばん上の行でボタン1・2 を入れ替えます。TAB（コントローラのボタン3）= 次に起動する機種（EmuLauncher を使うときだけ）。
+- **起動メニュー**: ROM（ROM の選択を開く）、Buttons（ボタンの配置 1 2 / 2 1）、SD（SD カードのピン）、Next（次に起動する機種。EmuLauncher を使うときだけ。←→ で選び Enter で決める）、Run。↑↓ = 選択、Enter（または Z / X）= 変更 / 実行。コントローラ1 でも操作できます（上下・左右、ボタン1 / 2 = Enter）。
+- **ROMの選択**: ↑↓ = 選択、Enter（または Z / X、コントローラのボタン1 / 2）= 選ぶ / フォルダに入る、「..」= 上へ、ESC（コントローラのボタン3）= メニューに戻る。
 - **キーボードでコントローラ1**: カーソルキー = 方向、**Z** = ボタン1、**X** = ボタン2。
 - **コントローラ**: このシリーズのジョイスティックコンバータ経由のアタリ仕様ジョイスティック（シリアル、`IO39`）、ポート1・2。ボタン3 = PAUSE、ボタン1・2・3 同時 = リセット。
-- **`[F12]`**: 一時停止 / 再開（PAUSEボタン）。**`[Shift] + [F12]`**: リセット（ROMの選択に戻る）。
+- **`[F12]`**: 一時停止 / 再開（PAUSEボタン）。**`[Shift] + [F12]`**: リセット（起動メニューに戻る）。
 - **SRAM**: 自動で保存します（スロット0。電池の代わり）。`[Shift] + [F10]` / `[Shift] + [F9]` = スロット1 / 2 に控えを保存、`[F10]` / `[F9]` = 読み込み。`[F11]` / `[Shift] + [F11]` = スロット0 を読み込み / 保存。
 - **ステート**: `[Shift] + [F6]` / `[F6]` = 保存 / 読み込み（PSRAM。電源を切ると消えます）。`[Shift] + [F5]` / `[F5]` = PSRAM のステートを SD カードへ書き出す / 読み戻す（そのあと `[F6]`）。
 - **`[F8]`**: PSG→SCC の入/切。**`[Shift] + [F8]`**: スプライトの横の枚数制限を外す / 戻す（ちらつきが減るゲームがあります）。
