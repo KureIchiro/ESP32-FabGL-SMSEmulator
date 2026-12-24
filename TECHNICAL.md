@@ -1,5 +1,11 @@
 # SEGA MarkIII Emulator for ESP32: technical notes
 
+## How it runs
+
+- The Z80 runs from IRAM with the program counter kept as a memory pointer. Memory is found through a table of 1 KB pages, which is rewritten only when a bank changes.
+- MODE4: every VRAM write also updates a copy of the patterns with 4 bits per dot, so a line is put together two dots at a time with a colour table. Sprites come from a list per line, eight dots at a time. SG-1000 titles are drawn at line 192, once per frame.
+- The picture goes straight into the VGA frame buffer (core 0); core 1 makes the sound and reads the keyboard.
+
 ## Sound
 
 - PSG and the FM Sound Unit (YM2413). Output rate 32768 Hz (`SOUND_RATE` near the top of `MarkIII.ino`; 16384 = the FabGL default used before).
@@ -33,6 +39,12 @@ Atari-type (D-Sub 9-pin) controllers through the joystick converter published wi
 ---
 
 # セガ・マークIII エミュレータ for ESP32: 技術的な説明
+
+## 動かし方
+
+- Z80 は、プログラムカウンタをメモリのポインタで持ち、IRAM で実行します。メモリは 1KB ごとの表で引き、表はバンクの切り替えがあったときだけ書き換えます。
+- MODE4: VRAM に書くたびに、1 ドット 4 ビットに並べ直したパターンの写しも更新しておき、1 ラインは色の表を引いて 2 ドットずつ組み立てます。スプライトはラインごとの表から、8 ドットずつ重ねます。SG-1000 のソフトは、フレームごとに 192 ライン目で画面全体を描きます。
+- 画面は VGA のフレームバッファに直接描きます（コア0）。コア1 は音とキーボードを受け持ちます。
 
 ## 音
 

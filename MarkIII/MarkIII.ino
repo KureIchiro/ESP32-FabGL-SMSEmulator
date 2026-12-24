@@ -95,8 +95,7 @@
 #else
 #define psramFixMissing() (ESP.getChipRevision() < 3)
 #endif
-#include "z80core.h"
-#include "vdp.h"
+#include "mk3.h"
 #include "emu2413.h"
 
 // TTGO VGA32
@@ -121,40 +120,13 @@
 
 #define SOUND_RATE 32768
 
-extern "C" {
-  uint8_t readByte(void* context, uint16_t addr);
-  void writeByte(void* context, uint16_t addr, uint8_t val);
-  int readIO(void* context, int port);
-  void writeIO(void* context, int port, int val);
-
-  extern z80_t cpu;
-
-  void WrZ80Slow(uint16_t Addr, uint8_t Value);
-  uint8_t InZ80(uint16_t Port);
-  void OutZ80(uint16_t Port, uint8_t Value);
-}
-
-z80_t cpu;
-
-void IRAM_ATTR WrZ80Slow(uint16_t Addr, uint8_t Value) {
-  writeByte(NULL, Addr, Value);
-}
-uint8_t IRAM_ATTR InZ80(uint16_t Port) {
-  return (byte)readIO(NULL, Port);
-}
-void IRAM_ATTR OutZ80(uint16_t Port, uint8_t Value) {
-  writeIO(NULL, Port, Value);
-}
-
 void listROMs();
 void detectMapper(uint32_t size);
 void updateKeyboard();
-static volatile bool nmiRequest = false;
 void updateFabGLSound();
 
 fabgl::VGAController DisplayController;
 fabgl::Canvas* canvas;
-fabgl::Bitmap* smsBitmap;
 fabgl::SoundGenerator soundGenerator(SOUND_RATE);
 fabgl::NoiseWaveformGenerator noiseGen;
 fabgl::PS2Controller PS2Controller;
@@ -163,7 +135,6 @@ int8_t scc_waveform[6][32] = { 0 };
 uint16_t scc_f[] = { 0, 0, 0, 0, 0, 0 };
 uint8_t scc_v[] = { 0, 0, 0, 0, 0, 0 };
 uint8_t scc_enable = 0x07;
-bool psg2scc = false;
 
 static const int BUFFER_SIZE = 512;
 const uint8_t SCC_VOL_TABLE[16] = {
@@ -196,41 +167,14 @@ void initSCCPresets() {
 String selectedRom;
 std::vector<String> romFiles;
 String current_dir = SD_ROOT "/ROM";
-uint8_t sms_joy_state_a = 0xFF;
-uint8_t sms_joy_state_b = 0xFF;
-uint8_t sms_memory_control = 0x00;
-volatile uint8_t sms_io_port_3F = 0xFF;
-const bool smsRegionExport = true;
-bool ym2413_enabled = false;
-volatile int current_scanline = 0;
 String current_rom_path = "";
-bool spriteHorizontalUnlimited = false;
 uint8_t renderCounter = 0;
 
-extern "C" { uint8_t* main_ram = nullptr; }
-uint8_t* game_rom_ptr = nullptr;
-uint8_t* bank_ptrs[3];
-uint32_t rom_size = 0;
-uint8_t cart_ram[32 * 1024];
-volatile uint32_t sramChanges = 0;
-bool sram_enabled = false;
-uint8_t sram_bank = 0;
-enum SmsMapperType { SMS_MAPPER_SEGA,
-                     SMS_MAPPER_CODEMASTERS };
-SmsMapperType smsMapper = SMS_MAPPER_SEGA;
-uint32_t bank_mask = 0;
-bool sega_mapper_locked = false;
-extern "C" { uint8_t* mem_read_map[64]; }
 std::vector<String> cachedRomFiles;
 String cachedDir = "";
 
 volatile bool frameReady = false;
 bool displayEnabled = true;
-
-enum class VideoMode {
-  TMS9918A,
-  MODE4
-};
 
 VideoMode detectVideoModeFromHeader(const uint8_t* rom_data, uint32_t size);
 
@@ -258,21 +202,11 @@ VideoMode determineVideoMode(const String& path, const uint8_t* rom_data = nullp
   return VideoMode::TMS9918A;
 }
 
-VideoMode currentVideoMode = VideoMode::MODE4;
-VDP* smsVdp = nullptr;
-static uint8_t **mk3_rows = nullptr;
-static bool mk3_direct = false;
-
-static DRAM_ATTR uint8_t g_vdp_vram[16384];
-static DRAM_ATTR uint8_t g_vdp_cram[32];
-static DRAM_ATTR uint8_t g_vdp_cramRGB[32];
-static DRAM_ATTR uint8_t g_vdp_reg[16];
-
 struct SaveState {
     char     magic[4];
     bool     valid;
     VDPState vdp;
-    z80_t    cpu_state;
+    uint32_t cpu_state[32];
     uint8_t  ram[0x2000];
     uint8_t  sram_data[32768];
     uint8_t  bank_regs[3];
@@ -285,6 +219,7 @@ struct SaveState {
     bool     ym2413_en;
     bool     psg2scc_en;
 };
+static_assert(sizeof(SaveState) == 60980, "the state files of the earlier versions");
 static SaveState* g_psram_state = nullptr;
 
 class YM2413Generator : public fabgl::WaveformGenerator {
@@ -656,192 +591,17 @@ private:
 };
 SN76489Generator psgGen;
 
-void IRAM_ATTR update_memory_map() {
-  uint8_t* b0_ptr = bank_ptrs[0];
-  for (int i = 0; i < 16; i++) {
-    mem_read_map[i] = b0_ptr + (i * 1024);
-  }
-  if (smsMapper == SMS_MAPPER_SEGA) {
-    mem_read_map[0] = game_rom_ptr;
-  }
+void IRAM_ATTR mk3PsgWrite(uint8_t v) { psgGen.writePort(v); }
+void IRAM_ATTR mk3FmWrite(uint8_t isData, uint8_t v) { fmGen->writePort(isData, v); }
 
-  uint8_t* b1_ptr = bank_ptrs[1];
-  for (int i = 0; i < 16; i++) {
-    mem_read_map[16 + i] = b1_ptr + (i * 1024);
-  }
-
-  if (sram_enabled) {
-    uint8_t* sram_ptr = &cart_ram[sram_bank * 0x4000];
-    for (int i = 0; i < 16; i++) {
-      mem_read_map[32 + i] = sram_ptr + (i * 1024);
-    }
-  } else {
-    uint8_t* b2_ptr = bank_ptrs[2];
-    for (int i = 0; i < 16; i++) {
-      mem_read_map[32 + i] = b2_ptr + (i * 1024);
-    }
-  }
-
-  for (int i = 0; i < 8; i++) {
-    mem_read_map[48 + i] = &main_ram[i * 1024];
-    mem_read_map[56 + i] = &main_ram[i * 1024];
-  }
+static volatile bool cpuHold = false, cpuHeld = false;
+static void holdCpu() {
+  cpuHold = true;
+  while (!cpuHeld) delay(1);
 }
-
-inline uint8_t IRAM_ATTR readByte(void* context, uint16_t addr) {
-  return mem_read_map[addr >> 10][addr & 0x03FF];
-}
-
-inline void IRAM_ATTR writeByte(void* context, uint16_t addr, uint8_t val) {
-  if (addr >= 0xC000) {
-    main_ram[addr & 0x1FFF] = val;
-
-    if (addr >= 0xFFFC) {
-      sega_mapper_locked = true;
-      bool changed = false;
-
-      switch (addr) {
-        case 0xFFFC:
-          if (rom_size <= 0x80000) {
-            bool next_sram_enabled = (val & 0x08) != 0;
-            uint8_t next_sram_bank = (val & 0x04) >> 2;
-            if (sram_enabled != next_sram_enabled || sram_bank != next_sram_bank) {
-              sram_enabled = next_sram_enabled;
-              sram_bank = next_sram_bank;
-              changed = true;
-            }
-          }
-          break;
-
-        case 0xFFFD:
-          bank_ptrs[0] = &game_rom_ptr[(val & bank_mask) * 0x4000];
-          changed = true;
-          break;
-
-        case 0xFFFE:
-          bank_ptrs[1] = &game_rom_ptr[(val & bank_mask) * 0x4000];
-          changed = true;
-          break;
-
-        case 0xFFFF:
-          bank_ptrs[2] = &game_rom_ptr[(val & bank_mask) * 0x4000];
-          changed = true;
-          break;
-      }
-
-      if (changed) update_memory_map();
-    }
-  } else {
-    if (addr >= 0x8000 && sram_enabled) {
-      uint8_t &d = cart_ram[(sram_bank * 0x4000) + (addr & 0x3FFF)];
-      if (d != val) { d = val; sramChanges++; }
-    } else if (!sega_mapper_locked && rom_size <= 0x80000) {
-      bool changed = false;
-      if (addr == 0x0000) {
-        smsMapper = SMS_MAPPER_CODEMASTERS;
-        bank_ptrs[0] = &game_rom_ptr[(val & bank_mask) * 0x4000];
-        changed = true;
-      } else if (addr == 0x4000) {
-        smsMapper = SMS_MAPPER_CODEMASTERS;
-        bank_ptrs[1] = &game_rom_ptr[(val & bank_mask) * 0x4000];
-        changed = true;
-      } else if (addr == 0x8000) {
-        smsMapper = SMS_MAPPER_CODEMASTERS;
-        bank_ptrs[2] = &game_rom_ptr[(val & bank_mask) * 0x4000];
-        changed = true;
-      }
-      if (changed) update_memory_map();
-    }
-  }
-}
-
-void writeWord(void* ctx, int addr, int val) {
-  writeByte(ctx, addr, val & 0xFF);
-  writeByte(ctx, addr + 1, val >> 8);
-}
-
-inline int IRAM_ATTR readIO(void* context, int port) {
-  uint8_t p = (uint8_t)port;
-
-  if (likely((p & 0xC0) == 0x80)) {
-    if (likely(currentVideoMode == VideoMode::MODE4)) {
-      return (p & 1) ? smsVdp->readControl() : smsVdp->readData();
-    }
-    return smsVdp->tms9918a_read(p & 0x01);
-  }
-
-  if ((p & 0xC1) == 0x40) {
-    int ln = current_scanline;
-    return (uint8_t)(ln <= 0xDA ? ln : ln - 6);
-  }
-
-  if (p == 0xF2) {
-    return ym2413_enabled ? 0x01 : 0x00;
-  }
-
-  if ((p & 0xC1) == 0xC0) {
-    uint8_t v = sms_joy_state_a & 0x3F;
-    v |= (sms_joy_state_b & 0x01) << 6;
-    v |= (sms_joy_state_b & 0x02) << 6;
-    return v;
-  }
-
-  if ((p & 0xC1) == 0xC1) {
-    uint8_t v = ((sms_joy_state_b >> 2) & 0x0F) | 0x30;
-    if (smsRegionExport) {
-      v |= (sms_io_port_3F & 0x02) ? ((sms_io_port_3F & 0x20) ? 0x40 : 0x00) : 0x40;
-      v |= (sms_io_port_3F & 0x08) ? ((sms_io_port_3F & 0x80) ? 0x80 : 0x00) : 0x80;
-    } else {
-      v |= 0xC0;
-    }
-    return v;
-  }
-
-  return 0xFF;
-}
-
-inline void IRAM_ATTR writeIO(void* context, int port, int val) {
-  uint8_t p = (uint8_t)port;
-  uint8_t v = (uint8_t)val;
-
-  if (likely((p & 0xC0) == 0x80)) {
-    if (likely(currentVideoMode == VideoMode::MODE4)) {
-      if (p & 1) smsVdp->writeControl(v);
-      else smsVdp->writeData(v);
-    } else {
-      smsVdp->tms9918a_write(p & 0x01, v);
-    }
-    return;
-  }
-
-  if ((p & 0xC0) == 0x40) {
-    psgGen.writePort(v);
-    return;
-  }
-
-  if (p == 0xF0) {
-    fmGen->writePort(0, v);
-    return;
-  }
-  if (p == 0xF1) {
-    fmGen->writePort(1, v);
-    return;
-  }
-
-  if (p == 0xF2) {
-    ym2413_enabled = (v & 0x01);
-    psg2scc = ym2413_enabled ^ 0x01;
-    return;
-  }
-
-  if ((p & 0xC1) == 0x00) {
-    sms_memory_control = v;
-    return;
-  }
-  if ((p & 0xC1) == 0x01) {
-    sms_io_port_3F = v;
-    return;
-  }
+static void releaseCpu() {
+  cpuHold = false;
+  while (cpuHeld) delay(1);
 }
 
 void clearStatus() {
@@ -932,10 +692,11 @@ String getStateFilePath() {
 }
 
 void saveStateToPSRAM() {
-  if (!g_psram_state || !smsVdp) return;
+  if (!g_psram_state) return;
+  holdCpu();
   memcpy(g_psram_state->magic, "SMS2", 4);
-  smsVdp->saveState(g_psram_state->vdp);
-  memcpy(&g_psram_state->cpu_state, &cpu, z80_state_size);
+  vdp.saveState(g_psram_state->vdp);
+  memcpy(g_psram_state->cpu_state, &cpu, z80_state_size);
   memcpy(g_psram_state->ram,       main_ram, 0x2000);
   memcpy(g_psram_state->sram_data, cart_ram, sizeof(cart_ram));
   for (int i = 0; i < 3; i++)
@@ -948,16 +709,18 @@ void saveStateToPSRAM() {
   g_psram_state->ym2413_en  = ym2413_enabled;
   g_psram_state->psg2scc_en = psg2scc;
   g_psram_state->valid = true;
+  releaseCpu();
   flashStatus("STATE SAVED", 800);
 }
 
 void loadStateFromPSRAM() {
-  if (!g_psram_state || !g_psram_state->valid || !smsVdp) {
+  if (!g_psram_state || !g_psram_state->valid) {
     flashStatus("NO STATE", 1000);
     return;
   }
-  smsVdp->loadState(g_psram_state->vdp);
-  memcpy(&cpu,      &g_psram_state->cpu_state, z80_state_size);
+  holdCpu();
+  vdp.loadState(g_psram_state->vdp);
+  memcpy(&cpu,      g_psram_state->cpu_state,  z80_state_size);
   memcpy(main_ram,  g_psram_state->ram,        0x2000);
   memcpy(cart_ram,  g_psram_state->sram_data,  sizeof(cart_ram));
   for (int i = 0; i < 3; i++)
@@ -970,6 +733,7 @@ void loadStateFromPSRAM() {
   psg2scc          = g_psram_state->psg2scc_en;
   if (fmGen) fmGen->setFullState(&g_psram_state->fm_opll, g_psram_state->fm_patch_idx);
   update_memory_map();
+  releaseCpu();
   flashStatus("STATE LOADED", 800);
 }
 
@@ -1090,11 +854,9 @@ void updateKeyboard() {
           sprintf(msgBuf, "DISPLAY TIMING %d", renderCounter);
           flashStatus(msgBuf, 1000);
         } else {
-          if (smsVdp) {
-            sprintf(msgBuf, "R0=%02X R1=%02X R8=%02X R9=%02X",
-                    smsVdp->reg_[0], smsVdp->reg_[1], smsVdp->reg_[8], smsVdp->reg_[9]);
-            flashStatus(msgBuf, 3000);
-          }
+          sprintf(msgBuf, "R0=%02X R1=%02X R8=%02X R9=%02X",
+                  vdp.reg_[0], vdp.reg_[1], vdp.reg_[8], vdp.reg_[9]);
+          flashStatus(msgBuf, 3000);
         }
       } else if (isBreak) f7_held = false;
     } else if (sc == 0x0A) {
@@ -1111,13 +873,8 @@ void updateKeyboard() {
             flashStatus("SCC DISABLED", 1000);
           }
         } else {
-          if (spriteHorizontalUnlimited == false) {
-            spriteHorizontalUnlimited = true;
-            flashStatus("NO LIMIT SPRITES", 1000);
-          } else {
-            spriteHorizontalUnlimited = false;
-            flashStatus("LIMIT SPRITES", 1000);
-          }
+          vdp.noSpriteLimit = !vdp.noSpriteLimit;
+          flashStatus(vdp.noSpriteLimit ? "NO LIMIT SPRITES" : "LIMIT SPRITES", 1000);
         }
       } else if (isBreak) f8_held = false;
     } else if (sc == 0x01) {
@@ -1125,7 +882,6 @@ void updateKeyboard() {
         f9_held = true;
         if (!isShift) {
           loadSRAMfromFile(2);
-          update_memory_map();
         } else {
           saveSRAMtoFile(2);
         }
@@ -1135,7 +891,6 @@ void updateKeyboard() {
         f10_held = true;
         if (!isShift) {
           loadSRAMfromFile(1);
-          update_memory_map();
         } else {
           saveSRAMtoFile(1);
         }
@@ -1145,7 +900,6 @@ void updateKeyboard() {
         f11_held = true;
         if (!isShift) {
           loadSRAMfromFile(0);
-          update_memory_map();
         } else {
           saveSRAMtoFile(0);
         }
@@ -1523,7 +1277,7 @@ void bootMenu() {
         snprintf(line, sizeof(line), "SD      : %s", m);
 #if EMU_SWITCH
       } else if (i == MENU_NEXT) {
-        char m[26];
+        char m[27];
         emuNextLabel(emuNext, "MARKIII", m, sizeof(m));
         snprintf(line, sizeof(line), "Next    : %s", m);
 #endif
@@ -1617,17 +1371,6 @@ void bootMenu() {
   canvas->clear();
 }
 
-void initMemorySMS() {
-  main_ram = (uint8_t*)heap_caps_malloc(0x2000, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
-  memset(main_ram, 0, 0x2000);
-
-  bank_ptrs[0] = &game_rom_ptr[0x0000];
-  bank_ptrs[1] = &game_rom_ptr[0x4000];
-  bank_ptrs[2] = &game_rom_ptr[0x8000];
-}
-
-#define CPU_CYCLE_NOWAIT 228
-#define CPU_CYCLE_4MHZ 255
 #ifdef USE_SERIAL_DEBUG2
 int64_t cpuStatMinUs = INT64_MAX, cpuStatMaxUs = 0, cpuStatSumUs = 0, cpuStatLastPrintUs = 0;
 uint32_t cpuStatCount = 0;
@@ -1657,8 +1400,6 @@ void updateLoadStats(int64_t* minUs, int64_t* maxUs, int64_t* sumUs, uint32_t* c
 void IRAM_ATTR cpuTask(void* pvParameters) {
   const int64_t frameTimeUs = 16684;
   int64_t nextFrameTime = esp_timer_get_time();
-  static uint8_t renderTiming = 0;
-  bool renderFrame = false;
   bool noWait = false, prevNoWait = false;
 
 #ifdef USE_SERIAL_DEBUG2
@@ -1675,52 +1416,20 @@ void IRAM_ATTR cpuTask(void* pvParameters) {
     updateController(prevNoWait);
     prevNoWait = noWait;
     nextFrameTime += frameTimeUs;
-    renderFrame = 1;
 
-    for (int i = 0; i < 262; ++i) {
-      current_scanline = i;
-
-      z80core_run(&cpu, CPU_CYCLE_NOWAIT);
-      if (nmiRequest) { nmiRequest = false; z80core_nmi_now(&cpu); }
-
-      if (currentVideoMode == VideoMode::MODE4) {
-        smsVdp->scanlineCheck(i);
-      } else {
-        if (i == 192) {
-          smsVdp->status_ |= 0x80;
-        }
-      }
-      if (i < 192) {
-        if (currentVideoMode == VideoMode::MODE4) {
-          if (renderFrame) {
-            smsVdp->renderSingleLine(i);
-          }
-        }
-      }
-
-      if (i == 192) {
-        if (currentVideoMode == VideoMode::TMS9918A) {
-          if (renderFrame) {
-            smsVdp->tms9918a_rasterize();
-          }
-        }
-        if (renderFrame) {
-          frameReady = true;
-        }
-      }
-
-      if ((currentVideoMode == VideoMode::MODE4 ? smsVdp->irqPending() : smsVdp->tms9918a_irq_pending())
-          && cpu.iff1) {
-        z80core_int(&cpu, 0xFF);
-      }
-    }
-
+    mk3RunFrame(&frameReady);
 #ifdef USE_SIGNAL_DEBUG
     digitalWrite(14, LOW);
 #endif
 #ifdef USE_SERIAL_DEBUG2
     updateLoadStats(&cpuStatMinUs, &cpuStatMaxUs, &cpuStatSumUs, &cpuStatCount, &cpuStatLastPrintUs, "CPU", esp_timer_get_time() - cpuProfStart);
 #endif
+    if (cpuHold) {
+      cpuHeld = true;
+      while (cpuHold) vTaskDelay(1);
+      nextFrameTime = esp_timer_get_time();
+      cpuHeld = false;
+    }
     int64_t now = esp_timer_get_time();
     int64_t waitTime = nextFrameTime - now;
     noWait = waitTime <= 0;
@@ -1902,10 +1611,6 @@ void setup() {
           bank_ptrs[2] = &game_rom_ptr[(2 % num_banks) * 0x4000];
 
           Serial.println("Memory mapping initialized.");
-
-          smsVdp = new VDP(g_vdp_vram, g_vdp_cram, g_vdp_cramRGB, g_vdp_reg);
-          smsVdp->reset();
-          smsBitmap = new fabgl::Bitmap(256, 192, smsVdp->visible_raster, fabgl::PixelFormat::Native);
         }
       } else {
         Serial.println("Failed to allocate PSRAM for ROM!");
@@ -1914,29 +1619,22 @@ void setup() {
     }
   }
 
-  if (smsVdp && currentVideoMode == VideoMode::MODE4) {
+  {
     DisplayController.processPrimitives();
-    mk3_rows = (uint8_t**)heap_caps_malloc(sizeof(uint8_t*) * SCREEN_H,
-                                           MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
-    bool ok = (mk3_rows != nullptr);
-    for (int y = 0; ok && y < SCREEN_H; y++) {
+    static uint8_t *rows[SCREEN_H];
+    uint8_t *spare = nullptr;
+    for (int y = 0; y < SCREEN_H; y++) {
       uint8_t *row = DisplayController.getScanline(y);
-      if (!row || ((uintptr_t)row & 3)) {
-        Serial.printf("VIEWPORT row %d is NULL or unaligned (%p) -> drawBitmap path\n", y, row);
-        ok = false;
-        break;
+      if (!row) {
+        if (!spare) {
+          spare = (uint8_t*)heap_caps_malloc(320, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+          Serial.printf("VIEWPORT: only %d rows\n", y);
+        }
+        row = spare;
       }
-      mk3_rows[y] = row + 32;
+      rows[y] = row + 32;
     }
-    if (ok) {
-      uint8_t sync = DisplayController.createRawPixel(fabgl::RGB222(0, 0, 0));
-      smsVdp->setDirectOutput(mk3_rows, sync);
-      mk3_direct = true;
-#if defined(USE_SERIAL_DEBUG) || defined(USE_SERIAL_DEBUG2)
-      Serial.printf("DIRECT VIEWPORT: row0=%p row1=%p stride=%d rawBlack=%02X\n",
-                    mk3_rows[0], mk3_rows[1], (int)(mk3_rows[1] - mk3_rows[0]), sync);
-#endif
-    }
+    vdp.init(rows, DisplayController.createRawPixel(fabgl::RGB222(0, 0, 0)));
   }
 
   memset(cart_ram, 0, sizeof(cart_ram));
@@ -2015,14 +1713,7 @@ void loop() {
 #ifdef USE_SIGNAL_DEBUG
     digitalWrite(2, HIGH);
 #endif
-    if (mk3_direct) {
-      DisplayController.processPrimitives();
-    } else {
-      smsVdp->flip_buffer();
-      smsBitmap->data = smsVdp->visible_raster;
-      canvas->drawBitmap(32, 0, smsBitmap);
-      DisplayController.processPrimitives();
-    }
+    DisplayController.processPrimitives();
 #ifdef USE_SERIAL_DEBUG
     int64_t t2 = esp_timer_get_time();
     c1_blit += t2 - t1;

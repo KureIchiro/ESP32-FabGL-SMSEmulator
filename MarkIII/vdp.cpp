@@ -1,24 +1,18 @@
-// 【最適化】Arduinoのesp32コアは既定で -Os。renderBGのピクセル本体は
-// 4つの8bit値に対する24回のシフト/マスク/OR で、-Os はまさにここで必要な
-// スケジューリングとレジスタ割り付けの妥協を抑制してしまう。
-// 8倍アンロールはテキストで展開済みなので -Os でも効いており、これは
-// ループ構造ではなく「本体」の話。
-// ※【注意】このファイルは IRAM_ATTR が23個あり、O3でコードが膨らむと
-//   リンク時に IRAM 溢れ("region `iram0_0_seg' overflowed")になる可能性がある。
-//   その場合はこの1行を消し、代わりに renderBG と renderSprites の定義に
-//   __attribute__((optimize("O3"))) を個別に付けること。
+// ============================================================================
+//  vdp.cpp - Mark III / Master System の VDP(vdp.h)
+//  2026-12-23 描画を作り直した:
+//   ・MODE4 のパターンは、VRAM に書かれたときに 1 ドット 4 ビットに並べ直しておく(chunky_)。描くときは 2 ドットずつ
+//     色の表(pair_)を引いて、FabGL の並びのまま行バッファに置く
+//   ・スプライトは、ラインごとの表(sprMask_)から出るものだけを、8 ドット単位の演算で重ねる
+//   ・SG-1000 のモードも、画面(ビューポート)に直接描く(前は PSRAM のラスタに描いて、コア1が写していた)
+//  2026-12-24 SG-1000 のモード: 色 0(透明)のところと画面オフのときに周辺色(R#7 の下位 4 ビット)を出す(実機と同じ。前は黒だった)
+// ============================================================================
 #pragma GCC optimize("O3")
-
 #include "vdp.h"
-#include <stdio.h>
-#include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 #include <esp_attr.h>
-#include <string.h>
 
-extern bool spriteHorizontalUnlimited;
-extern fabgl::VGAController DisplayController;
+#define ALWAYS_INLINE inline __attribute__((always_inline))
 
 static const uint8_t tms9918a_fixed_palette[16] = {
 	0x00,
@@ -39,32 +33,28 @@ static const uint8_t tms9918a_fixed_palette[16] = {
 	0x3F
 };
 
-static void buildBgTables();
+static DRAM_ATTR uint32_t s_spread[256];
+static DRAM_ATTR uint32_t s_nibMask[16];
+static DRAM_ATTR uint32_t s_line[2 + 64 + 2];
 
-VDP::VDP(uint8_t *vram_buf, uint8_t *cram_buf, uint8_t *cramRGB_buf, uint8_t *reg_buf) {
-	vram = vram_buf;
-	cram = cram_buf;
-	cramRGB = cramRGB_buf;
-	reg_ = reg_buf;
-	active_raster = rasterbuffer0;
-	visible_raster = rasterbuffer1;
-	buildBgTables();
+void VDP::init(uint8_t **rows, uint8_t syncBits) {
+	rows_ = rows;
+	sync_ = (uint32_t)(syncBits & 0xC0) * 0x01010101u;
+	noSpriteLimit = false;
+	for (int v = 0; v < 256; v++) {
+		uint32_t w = 0;
+		for (int b = 0; b < 8; b++) if ((v >> b) & 1) w |= 1u << (4 * b);
+		s_spread[v] = w;
+	}
+	for (int n = 0; n < 16; n++)
+		s_nibMask[n] = ((n & 8) ? 0x00FF0000u : 0) | ((n & 4) ? 0xFF000000u : 0) | ((n & 2) ? 0x000000FFu : 0) | ((n & 1) ? 0x0000FF00u : 0);
 	reset();
 }
 
 void VDP::reset() {
-	memset(vram, 0, 16384);
-	memset(cram, 0, 32);
-	memset(cramRGB, 0, 32);
-	memset(reg_, 0, 16);
-
-	memset(sprite_line_count, 0, sizeof(sprite_line_count));
-	memset(sprite_line_list, 0, sizeof(sprite_line_list));
-	memset(rasterbuffer0, 0, sizeof(rasterbuffer0));
-	memset(rasterbuffer1, 0, sizeof(rasterbuffer1));
-	active_raster = rasterbuffer0;
-	visible_raster = rasterbuffer1;
-
+	memset(vram, 0, sizeof(vram));
+	memset(cram, 0, sizeof(cram));
+	memset(reg_, 0, sizeof(reg_));
 	vaddr_ = 0;
 	vcode_ = 0;
 	vlatch_ = 0;
@@ -73,697 +63,390 @@ void VDP::reset() {
 	status_ = 0;
 	vscroll_ = 0;
 	linecnt_ = 0xFF;
+	read_mode = 0;
 	vint_pending_ = false;
 	hint_pending_ = false;
-
 	memcpy(cram, tms9918a_fixed_palette, 16);
-	memcpy(cramRGB, tms9918a_fixed_palette, 16);
+	rebuildAll();
 }
 
-void IRAM_ATTR VDP::writeData(uint8_t v) {
-	vcmd_ = false;
-	if (vcode_ == 3) setCRAM(vaddr_ & 0x1F, v);
-	else             vram[vaddr_ & 0x3FFF] = v;
-	vaddr_ = (vaddr_ + 1) & 0x3FFF;
-	rbuf_ = v;
+void VDP::rebuildAll() {
+	for (int i = 0; i < 4096; i++)
+		chunky_[i] = s_spread[vram[i * 4]] | (s_spread[vram[i * 4 + 1]] << 1) | (s_spread[vram[i * 4 + 2]] << 2) | (s_spread[vram[i * 4 + 3]] << 3);
+	for (int p = 0; p < 2; p++)
+		for (int n = 0; n < 256; n++)
+			pair_[p][n] = (uint16_t)((sync_ & 0xFFFF) | (cram[p * 16 + (n >> 4)] & 0x3F) | ((cram[p * 16 + (n & 15)] & 0x3F) << 8));
+	sat_ = (uint16_t)((reg_[5] & 0x7E) << 7);
+	sprDirty_ = true;
+	sprBuilds_ = 0;
 }
 
-uint8_t IRAM_ATTR VDP::readData() {
+void IRAM_ATTR __attribute__((noinline)) VDP::setCram(unsigned i, uint32_t v) {
+	if (cram[i] == (uint8_t)v) return;
+	cram[i] = (uint8_t)v;
+	uint8_t *const t = (uint8_t *)pair_[i >> 4];
+	const unsigned n = i & 15;
+	const uint8_t c = (uint8_t)((sync_ & 0xC0) | (v & 0x3F));
+	uint8_t *l = t + n * 32, *r = t + n * 2 + 1;
+	for (int k = 0; k < 4; k++, l += 8, r += 128) {
+		l[0] = l[2] = l[4] = l[6] = c;
+		r[0] = r[32] = r[64] = r[96] = c;
+	}
+}
+
+void IRAM_ATTR VDP::writeData(uint32_t v) {
+	const unsigned a = vaddr_;
 	vcmd_ = false;
-	uint8_t ret = rbuf_;
-	rbuf_ = vram[vaddr_ & 0x3FFF];
-	vaddr_ = (vaddr_ + 1) & 0x3FFF;
+	rbuf_ = (uint8_t)v;
+	vaddr_ = (uint16_t)((a + 1) & 0x3FFF);
+	if (vcode_ == 3) { setCram(a & 0x1F, v); return; }
+	uint8_t *const d = &vram[a];
+	if (*d == v) return;
+	*d = (uint8_t)v;
+	const unsigned p = a & 3;
+	uint32_t *const c = &chunky_[a >> 2];
+	*c = (*c & ~(0x11111111u << p)) | (s_spread[v] << p);
+	if (a - sat_ < 64) sprDirty_ = true;
+}
+
+uint32_t IRAM_ATTR VDP::readData() {
+	const unsigned a = vaddr_;
+	const uint32_t ret = rbuf_;
+	vcmd_ = false;
+	rbuf_ = vram[a];
+	vaddr_ = (uint16_t)((a + 1) & 0x3FFF);
 	return ret;
 }
 
-void IRAM_ATTR VDP::writeControl(uint8_t v) {
+void IRAM_ATTR VDP::writeControl(uint32_t v) {
 	if (!vcmd_) {
-		vlatch_ = v;
-		vaddr_ = (vaddr_ & 0x3F00) | v;
+		vlatch_ = (uint8_t)v;
+		vaddr_ = (uint16_t)((vaddr_ & 0x3F00) | v);
 		vcmd_ = true;
 		return;
 	}
 	vcmd_ = false;
-	vcode_ = (v >> 6) & 0x03;
-	vaddr_ = ((uint16_t)(v & 0x3F) << 8) | vlatch_;
-
-	switch (vcode_) {
-		case 0:
-			rbuf_ = vram[vaddr_ & 0x3FFF];
-			vaddr_ = (vaddr_ + 1) & 0x3FFF;
-			break;
-		case 2:
-			{
-				uint8_t rn = v & 0x0F;
-				if (rn < 11) {
-					reg_[rn] = vlatch_;
-				}
-			}
-			break;
-		default:
-			break;
+	const unsigned code = v >> 6, a = ((v & 0x3F) << 8) | vlatch_;
+	vcode_ = (uint8_t)code;
+	vaddr_ = (uint16_t)a;
+	if (code == 0) {
+		rbuf_ = vram[a];
+		vaddr_ = (uint16_t)((a + 1) & 0x3FFF);
+	} else if (code == 2) {
+		const unsigned rn = v & 0x0F;
+		if (rn < 11) {
+			const uint8_t x = vlatch_, old = reg_[rn];
+			reg_[rn] = x;
+			if (rn == 5) { sat_ = (uint16_t)((x & 0x7E) << 7); if ((x ^ old) & 0x7E) sprDirty_ = true; }
+			else if (rn == 1 && ((x ^ old) & 0x02)) sprDirty_ = true;
+		}
 	}
 }
 
-uint8_t IRAM_ATTR VDP::readControl() {
-	uint8_t ret = status_;
+uint32_t IRAM_ATTR VDP::readControl() {
+	const uint32_t ret = status_;
 	status_ = 0;
 	vint_pending_ = false;
 	hint_pending_ = false;
 	return ret;
 }
 
-#define BG_SCRATCH_W (33 * 8)
-static uint32_t s_nib_fwd[16], s_nib_rev[16];
-static uint8_t  s_bgpx[BG_SCRATCH_W] __attribute__((aligned(4)));
-static uint8_t  s_bgin[BG_SCRATCH_W] __attribute__((aligned(4)));
+struct BgSpan {
+	const uint32_t *chunky;
+	const uint16_t *pal;
+	uint32_t *pri;
+};
 
-static void buildBgTables() {
-	for (int n = 0; n < 16; n++) {
-		uint32_t f = 0, r = 0;
-		for (int k = 0; k < 4; k++) {
-			if ((n >> (3 - k)) & 1) f |= 1u << (8 * k);
-			if ((n >> k) & 1)       r |= 1u << (8 * k);
+#ifdef __XTENSA__
+#define PUT_EVEN(o0, o1, o2, o3, p, S1, S2) \
+	"extui %[x], %[c], 24, 8\n extui %[y], %[c], 16, 8\n addx2 %[x], %[x], " p "\n addx2 %[y], %[y], " p "\n" \
+	"l16ui %[x], %[x], 0\n l16ui %[y], %[y], 0\n extui %[z], %[c], 8, 8\n extui %[t], %[c], 0, 8\n" \
+	"s16i %[x], %[w], " #o0 "\n s16i %[y], %[w], " #o1 "\n addx2 %[z], %[z], " p "\n addx2 %[t], %[t], " p "\n" \
+	"l16ui %[z], %[z], 0\n l16ui %[t], %[t], 0\n" S1 S2 "s16i %[z], %[w], " #o2 "\n s16i %[t], %[w], " #o3 "\n"
+#define PUT_ODD(l, o0, o1, o2, r, p, S1, S2) \
+	"extui %[x], %[c], 28, 4\n extui %[y], %[c], 20, 8\n addx2 %[x], %[x], " p "\n addx2 %[y], %[y], " p "\n" \
+	"l8ui %[x], %[x], 1\n l16ui %[y], %[y], 0\n extui %[z], %[c], 12, 8\n addx2 %[z], %[z], " p "\n" \
+	"s8i %[x], %[w], " #l "\n s16i %[y], %[w], " #o0 "\n l16ui %[z], %[z], 0\n extui %[x], %[c], 4, 8\n extui %[y], %[c], 0, 4\n" \
+	"addx2 %[x], %[x], " p "\n addx2 %[y], %[y], " p "\n l16ui %[x], %[x], 0\n l8ui %[y], %[y], 1\n" \
+	"s16i %[z], %[w], " #o1 "\n" S1 S2 "s16i %[x], %[w], " #o2 "\n s8i %[y], %[w], " #r "\n"
+#define PUT0(p, S1, S2) PUT_EVEN(2, 0, 6, 4, p, S1, S2)
+#define PUT2(p, S1, S2) PUT_EVEN(0, 6, 4, 10, p, S1, S2)
+#define PUT1(p, S1, S2) PUT_ODD(3, 0, 6, 4, 10, p, S1, S2)
+#define PUT3(p, S1, S2) PUT_ODD(1, 6, 4, 10, 8, p, S1, S2)
+#define NEXT1 "l16ui %[e], %[np], 2\n"
+#define NEXT2 "addi.n %[np], %[np], 2\n"
+#define BG_LOOP(PUT) asm volatile( \
+	"l16ui %[e], %[np], 0\n" \
+	"loop %[n], 9f\n" \
+	"extui %[t], %[e], 0, 9\n extui %[e], %[e], 9, 4\n slli %[t], %[t], 5\n add.n %[t], %[t], %[cb]\n l32i.n %[c], %[t], 0\n" \
+	"bnez %[e], 5f\n" \
+	PUT("%[pal]", NEXT1, NEXT2) \
+	"8: addi.n %[w], %[w], 8\n" \
+	"9: j 7f\n" \
+	"5: bbci %[e], 1, 51f\n add.n %[t], %[t], %[vf]\n l32i.n %[c], %[t], 0\n"                                   \
+	"51: bbci %[e], 0, 52f\n ssai 8\n srli %[t], %[c], 16\n src %[t], %[t], %[c]\n src %[t], %[t], %[t]\n src %[c], %[c], %[t]\n"    \
+	"srli %[t], %[c], 4\n and %[t], %[t], %[m]\n and %[c], %[c], %[m]\n slli %[c], %[c], 4\n or %[c], %[c], %[t]\n"        \
+	"52: bbci %[e], 3, 53f\n s32i.n %[w], %[pri], 0\n s32i.n %[c], %[pri], 4\n addi.n %[pri], %[pri], 8\n"          \
+	"53: extui %[t], %[e], 2, 1\n slli %[t], %[t], 9\n add.n %[e], %[pal], %[t]\n"                               \
+	PUT("%[e]", "", "") \
+	NEXT1 NEXT2 "j 8b\n" \
+	"7:\n" \
+	: [w] "+&a" (w), [np] "+&a" (np), [pri] "+&a" (pri), [e] "=&a" (e), [c] "=&a" (c), [x] "=&a" (x), [y] "=&a" (y), [z] "=&a" (z), [t] "=&a" (t) \
+	: [n] "a" (n), [cb] "a" (cb), [pal] "a" (s->pal), [vf] "a" ((7 - 2 * ty) * 4), [m] "a" (0x0F0F0F0Fu) : "memory")
+
+template <int V> static uint8_t *IRAM_ATTR __attribute__((noinline)) bgTiles(BgSpan *s, const uint16_t *np, int n, int ty, uint8_t *d) {
+	uint8_t *w = d - V;
+	uint32_t *pri = s->pri;
+	const uint32_t *const cb = s->chunky + ty;
+	uint32_t e, c, x, y, z, t;
+	if (V == 0) BG_LOOP(PUT0);
+	else if (V == 1) BG_LOOP(PUT1);
+	else if (V == 2) BG_LOOP(PUT2);
+	else BG_LOOP(PUT3);
+	s->pri = pri;
+	return w + V;
+}
+#else
+template <int V> static ALWAYS_INLINE void put8(uint8_t *w, uint32_t c, const uint16_t *pal) {
+	#define PAIR(at, s) *(uint16_t *)(void *)(w + (at)) = pal[(c >> (s)) & 0xFF]
+	#define DOT(at, s) w[at] = (uint8_t)(pal[(c >> (s)) & 15] >> 8)
+	if (V == 0)      { PAIR(2, 24); PAIR(0, 16); PAIR(6, 8); PAIR(4, 0); }
+	else if (V == 2) { PAIR(0, 24); PAIR(6, 16); PAIR(4, 8); PAIR(10, 0); }
+	else if (V == 1) { DOT(3, 28); PAIR(0, 20); PAIR(6, 12); PAIR(4, 4); DOT(10, 0); }
+	else             { DOT(1, 28); PAIR(6, 20); PAIR(4, 12); PAIR(10, 4); DOT(8, 0); }
+	#undef PAIR
+	#undef DOT
+}
+template <int V> static uint8_t *bgTiles(BgSpan *s, const uint16_t *np, int n, int ty, uint8_t *d) {
+	const uint32_t *const cb = s->chunky + ty;
+	uint8_t *w = d - V;
+	for (; n; n--, w += 8) {
+		const uint32_t e = *np++;
+		const uint32_t *const cp = cb + ((e & 0x1FF) << 3);
+		uint32_t c = *cp;
+		if (e & 0x0400) c = cp[7 - 2 * ty];
+		if (e & 0x0200) {
+			c = (c >> 16) | (c << 16);
+			c = ((c >> 8) & 0x00FF00FFu) | ((c & 0x00FF00FFu) << 8);
+			c = ((c >> 4) & 0x0F0F0F0Fu) | ((c & 0x0F0F0F0Fu) << 4);
 		}
-		s_nib_fwd[n] = f;
-		s_nib_rev[n] = r;
+		if (e & 0x1000) { *s->pri++ = (uint32_t)(uintptr_t)w; *s->pri++ = c; }
+		put8<V>(w, c, s->pal + ((e & 0x0800) >> 3));
 	}
+	return w + V;
+}
+#endif
+typedef uint8_t *(*BgFn)(BgSpan *, const uint16_t *, int, int, uint8_t *);
+static DRAM_ATTR BgFn const s_bgFn[4] = { bgTiles<0>, bgTiles<1>, bgTiles<2>, bgTiles<3> };
+
+static ALWAYS_INLINE void copyRow(uint32_t *d, const uint32_t *s) {
+#ifdef __XTENSA__
+	uint32_t a, b, c, e;
+	asm volatile(
+		"loop %[n], 1f\n"
+		"l32i.n %[a], %[s], 0\n l32i.n %[b], %[s], 4\n l32i.n %[c], %[s], 8\n l32i.n %[e], %[s], 12\n"
+		"s32i.n %[a], %[d], 0\n s32i.n %[b], %[d], 4\n s32i.n %[c], %[d], 8\n s32i.n %[e], %[d], 12\n"
+		"l32i.n %[a], %[s], 16\n l32i.n %[b], %[s], 20\n l32i.n %[c], %[s], 24\n l32i.n %[e], %[s], 28\n"
+		"s32i.n %[a], %[d], 16\n s32i.n %[b], %[d], 20\n s32i.n %[c], %[d], 24\n s32i.n %[e], %[d], 28\n"
+		"addi %[s], %[s], 32\n addi %[d], %[d], 32\n"
+		"1:\n"
+		: [s] "+&a" (s), [d] "+&a" (d), [a] "=&a" (a), [b] "=&a" (b), [c] "=&a" (c), [e] "=&a" (e) : [n] "a" (8) : "memory");
+#else
+	memcpy(d, s, 256);
+#endif
+}
+static ALWAYS_INLINE void fillRow(uint32_t *d, uint32_t w) {
+#ifdef __XTENSA__
+	asm volatile("loop %[n], 1f\n s32i.n %[w], %[d], 0\n s32i.n %[w], %[d], 4\n s32i.n %[w], %[d], 8\n s32i.n %[w], %[d], 12\n addi %[d], %[d], 16\n 1:\n" : [d] "+&a" (d) : [w] "a" (w), [n] "a" (16) : "memory");
+#else
+	for (int k = 0; k < 64; k++) d[k] = w;
+#endif
 }
 
-int IRAM_ATTR VDP::renderLineScratch(int y) {
-	if (!(reg_[1] & 0x40)) {
-		uint8_t bg = cramRGB[16 + (reg_[7] & 0x0F)];
-		memset(s_bgpx, bg, SCREEN_W);
-		return 0;
-	}
-
-	int fine = renderBG(y, s_bgpx, s_bgin);
-	uint8_t *px = s_bgpx + fine;
-	renderSprites(y, px, s_bgin + fine);
-
-	if (reg_[0] & 0x20) {
-		memset(px, 0, 8);
-	}
-	return fine;
-}
-
-void IRAM_ATTR VDP::renderLine(int y, uint8_t *line_buf) {
-	int fine = renderLineScratch(y);
-	memcpy(line_buf, s_bgpx + fine, SCREEN_W);
-}
-
-int IRAM_ATTR VDP::renderBG(int y, uint8_t *px, uint8_t *bginfo) {
-	const uint16_t nt = ntBase();
-	const int scx = ((reg_[0] & 0x40) && y < 16) ? 0 : reg_[8];
-
-	int bg0 = (256 - scx) & 255;
-	int fine = bg0 & 7;
-	int tcol0 = bg0 >> 3;
-
-	const uint8_t *vram_ptr = vram;
-	const uint32_t *F = s_nib_fwd;
-	const uint32_t *R = s_nib_rev;
-	int current_scy_base = vscroll_ % 224;
-	bool v_lock = (reg_[0] & 0x80);
-	const int lock_tc = fine ? 25 : 24;
-	const bool small_nt = !(reg_[2] & 0x01);
-
-	uint32_t *opx = (uint32_t *)px;
-	uint32_t *obi = (uint32_t *)bginfo;
-
-	for (int tc = 0; tc <= 32; tc++, opx += 2, obi += 2) {
-		int col = (tcol0 + tc) & 31;
-		int current_scy = (v_lock && tc >= lock_tc) ? 0 : current_scy_base;
-		int sum_y = y + current_scy;
-		int eff_y = (sum_y >= 224) ? sum_y - 224 : sum_y;
-		int row = eff_y >> 3;
-		if (small_nt) row &= ~0x10;
-		int tile_y = eff_y & 7;
-		uint16_t na = (nt + (row * 32 + col) * 2) & 0x3FFF;
-		uint16_t n_val = *(const uint16_t *)&vram_ptr[na];
-		uint16_t tile = n_val & 0x01FF;
-		bool hflip = n_val & 0x0200;
-		bool vflip = n_val & 0x0400;
-		const uint8_t *pal = &cramRGB[(n_val & 0x0800) ? 16 : 0];
-		uint32_t pri4 = (n_val & 0x1000) ? 0x10101010u : 0u;
-		int ty = vflip ? (7 - tile_y) : tile_y;
-		uint16_t ta = ((tile << 5) | (ty << 2)) & 0x3FFF;
-		uint32_t b32 = *(const uint32_t *)&vram_ptr[ta];
-
-		uint32_t h0 = (b32 >>  4) & 15, l0 =  b32        & 15;
-		uint32_t h1 = (b32 >> 12) & 15, l1 = (b32 >>  8) & 15;
-		uint32_t h2 = (b32 >> 20) & 15, l2 = (b32 >> 16) & 15;
-		uint32_t h3 = (b32 >> 28),      l3 = (b32 >> 24) & 15;
-
-		uint32_t c0, c1;
-		if (!hflip) {
-			c0 = F[h0] | (F[h1] << 1) | (F[h2] << 2) | (F[h3] << 3);
-			c1 = F[l0] | (F[l1] << 1) | (F[l2] << 2) | (F[l3] << 3);
-		} else {
-			c0 = R[l0] | (R[l1] << 1) | (R[l2] << 2) | (R[l3] << 3);
-			c1 = R[h0] | (R[h1] << 1) | (R[h2] << 2) | (R[h3] << 3);
+void IRAM_ATTR __attribute__((noinline)) VDP::buildSprites() {
+	uint32_t *m = sprMask_[0];
+	for (int i = 0; i < 192; i++, m += 2) m[0] = m[1] = 0;
+	const uint8_t *const st = &vram[sat_];
+	const int sph = (reg_[1] & 0x02) ? 16 : 8;
+	for (int w = 0; w < 2; w++) {
+		uint32_t bit = 0x80000000u;
+		for (int s = 0; s < 32; s++, bit >>= 1) {
+			const unsigned sy = st[w * 32 + s];
+			if (sy == 0xD0) return;
+			unsigned y = (sy + 1) & 0xFF;
+			for (int n = sph; n; n--) {
+				if (y < 192) sprMask_[y][w] |= bit;
+				y = (y + 1) & 0xFF;
+			}
 		}
-
-		obi[0] = c0 | pri4;
-		obi[1] = c1 | pri4;
-		opx[0] =  (uint32_t)pal[ c0        & 15]
-		       | ((uint32_t)pal[(c0 >>  8) & 15] <<  8)
-		       | ((uint32_t)pal[(c0 >> 16) & 15] << 16)
-		       | ((uint32_t)pal[ c0 >> 24      ] << 24);
-		opx[1] =  (uint32_t)pal[ c1        & 15]
-		       | ((uint32_t)pal[(c1 >>  8) & 15] <<  8)
-		       | ((uint32_t)pal[(c1 >> 16) & 15] << 16)
-		       | ((uint32_t)pal[ c1 >> 24      ] << 24);
 	}
-	return fine;
 }
 
-void IRAM_ATTR VDP::renderSprites(int y, uint8_t *px, uint8_t *bginfo) {
-	const uint16_t sat = satBase();
-	const uint16_t spb = sprBase();
-	const bool tall = (reg_[1] & 0x02) != 0;
-	const int sph = tall ? 16 : 8;
-	const bool xshift = (reg_[0] & 0x08) != 0;
-
-	int count = 0;
-	int jobs_sx[64];
-	uint8_t jobs_tile[64];
-	int jobs_line[64];
-	int job_count = 0;
-
-	const uint8_t *vram_ptr = vram;
-	uint16_t sat_masked = sat & 0x3FFF;
-
-	for (int s = 0; s < 64; s++) {
-		int sy = vram_ptr[(sat_masked + s) & 0x3FFF];
+void IRAM_ATTR __attribute__((noinline)) VDP::scanSprites(int y, uint32_t *m) const {
+	const uint8_t *const st = &vram[sat_];
+	const unsigned sph = (reg_[1] & 0x02) ? 16 : 8;
+	m[0] = m[1] = 0;
+	for (unsigned s = 0; s < 64; s++) {
+		const unsigned sy = st[s];
 		if (sy == 0xD0) break;
-
-		int line = (uint8_t)(y - sy - 1);
-		if (line >= sph) continue;
-
-		if (!spriteHorizontalUnlimited && ++count > 8) {
-			status_ |= 0x40;
-			break;
-		}
-
-		uint16_t attr = (sat_masked + 128 + s * 2) & 0x3FFF;
-		uint16_t attr_val = *(const uint16_t *)&vram_ptr[attr];
-		int sx = (attr_val & 0xFF) - (xshift ? 8 : 0);
-		uint8_t tile = (attr_val >> 8) & 0xFF;
-
-		jobs_sx[job_count] = sx;
-		jobs_tile[job_count] = tile;
-		jobs_line[job_count] = line;
-		job_count++;
+		if (((unsigned)(y - (int)sy - 1) & 0xFF) < sph) m[s >> 5] |= 0x80000000u >> (s & 31);
 	}
+}
 
-	const uint8_t *sprite_cram = &cramRGB[16];
-	const uint32_t *F = s_nib_fwd;
+static ALWAYS_INLINE uint32_t opaque(uint32_t c) {
+	c |= c >> 2;
+	c |= c >> 1;
+	c &= 0x11111111u;
+	return (c << 4) - c;
+}
 
-	uint32_t occ[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-	bool coll = false;
-
-	for (int i = 0; i < job_count; i++) {
-		int sx = jobs_sx[i];
-		uint8_t tile = jobs_tile[i];
-		int local_y = jobs_line[i];
-
-		if (tall) tile &= 0xFE;
-
-		if (tall && local_y >= 8) {
-			tile++;
-			local_y -= 8;
+void IRAM_ATTR __attribute__((noinline)) VDP::drawSprites(int y, uint32_t m0, uint32_t m1, uint8_t *px, const uint32_t *pri, const uint32_t *priEnd, unsigned fine) {
+	uint32_t occ[34], col[34];
+	uint32_t used = 0, coll = 0;
+	const uint8_t *const st = &vram[sat_];
+	const uint32_t *const pat = chunky_ + ((reg_[6] & 0x04) ? 2048 : 0);
+	const bool tall = (reg_[1] & 0x02) != 0;
+	const int left = (reg_[0] & 0x08) ? 0 : 8;
+	int room = noSpriteLimit ? 64 : 8;
+	unsigned base = 0;
+	for (;;) {
+		if (!m0) {
+			if (base) break;
+			m0 = m1; base = 32;
+			if (!m0) break;
 		}
-
-		uint16_t ta = (spb | (tile << 5) | (local_y << 2)) & 0x3FFF;
-
-		uint32_t b32 = *(const uint32_t *)&vram_ptr[ta];
-		uint32_t c0 = F[(b32 >> 4) & 15] | (F[(b32 >> 12) & 15] << 1) | (F[(b32 >> 20) & 15] << 2) | (F[b32 >> 28] << 3);
-		uint32_t c1 = F[b32 & 15] | (F[(b32 >> 8) & 15] << 1) | (F[(b32 >> 16) & 15] << 2) | (F[(b32 >> 24) & 15] << 3);
-		if (!(c0 | c1)) continue;
-
-		for (int k = 0; k < 8; k++) {
-			uint32_t idx = (k < 4 ? (c0 >> (8 * k)) : (c1 >> (8 * (k - 4)))) & 15;
-			int x = sx + k;
-			if (!idx || (unsigned)x >= SCREEN_W) continue;
-			uint32_t bit = 0x80000000u >> (x & 31);
-			uint32_t &w = occ[x >> 5];
-			if (w & bit) { coll = true; continue; }
-			w |= bit;
-			uint8_t bgi = bginfo[x];
-			if (!((bgi & 0x10) && (bgi & 0x0F) != 0)) px[x] = sprite_cram[idx];
+		const unsigned k = (unsigned)__builtin_clz(m0);
+		m0 &= ~(0x80000000u >> k);
+		if (--room < 0) { status_ |= 0x40; break; }
+		const unsigned s = base + k;
+		const unsigned line = (unsigned)(y - (int)st[s] - 1) & 0xFF;
+		const unsigned at = *(const uint16_t *)(const void *)&st[128 + s * 2];
+		unsigned tile = at >> 8;
+		if (tall) tile &= 0xFE;
+		const uint32_t c = pat[tile * 8 + line];
+		if (!c) continue;
+		const uint32_t o = opaque(c);
+		const unsigned x = (at & 0xFF) + (unsigned)left, g = x >> 3, sh = (x & 7) * 4;
+		if (g) {
+			const uint32_t b = 1u << (32 - g), w = o >> sh, v = c >> sh;
+			if (used & b) { const uint32_t q = occ[g]; coll |= q & w; col[g] |= v & ~q; occ[g] = q | w; }
+			else { used |= b; occ[g] = w; col[g] = v; }
+		}
+		if (sh && g < 32) {
+			const uint32_t b = 1u << (31 - g), w = o << (32 - sh), v = c << (32 - sh);
+			if (used & b) { const uint32_t q = occ[g + 1]; coll |= q & w; col[g + 1] |= v & ~q; occ[g + 1] = q | w; }
+			else { used |= b; occ[g + 1] = w; col[g + 1] = v; }
 		}
 	}
 	if (coll) status_ |= 0x20;
+	if (!used) return;
+	for (; pri != priEnd; pri += 2) {
+		const uint32_t o = opaque(pri[1]);
+		const unsigned x = (unsigned)((uint8_t *)(uintptr_t)pri[0] - px) + 8 + (fine & 3), g = x >> 3, sh = (x & 7) * 4;
+		occ[g] &= ~(o >> sh);
+		if (sh) occ[g + 1] &= ~(o << (32 - sh));
+	}
+	const uint16_t *const pal = pair_[1];
+	do {
+		const unsigned g = (unsigned)__builtin_clz(used) + 1;
+		used &= ~(0x80000000u >> (g - 1));
+		const uint32_t o = occ[g], c = col[g];
+		uint8_t *const d = px + (g - 1) * 8;
+		#define PUT2(sh, at) { const uint32_t e = (o >> (sh)) & 0xFF; if (e) { const uint32_t q = pal[(c >> (sh)) & 0xFF]; \
+			if (e == 0xFF) *(uint16_t *)(void *)(d + (at)) = (uint16_t)q; else if (e == 0xF0) d[at] = (uint8_t)q; else d[(at) + 1] = (uint8_t)(q >> 8); } }
+		PUT2(24, 2) PUT2(16, 0) PUT2(8, 6) PUT2(0, 4)
+		#undef PUT2
+	} while (used);
 }
 
-static uint8_t **s_direct_rows = nullptr;
-static uint32_t  s_direct_sync = 0;
-
-void VDP::setDirectOutput(uint8_t **rows, uint8_t syncBits) {
-	s_direct_sync = (uint32_t)(syncBits & 0xC0) * 0x01010101u;
-	s_direct_rows = rows;
-}
-
-void IRAM_ATTR VDP::renderSingleLine(int y) {
-	if (y < 0 || y >= SCREEN_H) return;
-
-	uint8_t **rows = s_direct_rows;
-	if (rows != nullptr) {
-		int fine = renderLineScratch(y);
-		const uint32_t *s = (const uint32_t *)(s_bgpx + (fine & ~3));
-		uint32_t *d = (uint32_t *)rows[y];
-		const uint32_t sync = s_direct_sync;
-		const int sh = (fine & 3) * 8;
-		if (sh == 0) {
-			for (int k = 0; k < SCREEN_W / 4; k++) {
-				uint32_t w = (s[k] & 0x3F3F3F3Fu) | sync;
-				d[k] = (w >> 16) | (w << 16);
-			}
-		} else {
-			uint32_t a = s[0];
-			for (int k = 0; k < SCREEN_W / 4; k++) {
-				uint32_t b = s[k + 1];
-				uint32_t w = (((a >> sh) | (b << (32 - sh))) & 0x3F3F3F3Fu) | sync;
-				d[k] = (w >> 16) | (w << 16);
-				a = b;
-			}
-		}
+void IRAM_ATTR VDP::renderLine(int y) {
+	uint32_t *const row = (uint32_t *)(void *)rows_[y];
+	if (y == 0) sprBuilds_ = 0;
+	const unsigned r0 = reg_[0];
+	if (__builtin_expect(!(reg_[1] & 0x40), 0)) {
+		const uint32_t w = sync_ | (cram[16 + (reg_[7] & 0x0F)] & 0x3F) * 0x01010101u;
+		fillRow(row, w);
 		return;
 	}
 
-	if (active_raster != nullptr) {
-		uint8_t *line_buf = &active_raster[y * SCREEN_W];
-		renderLine(y, line_buf);
-	}
-}
+	const unsigned bg0 = ((r0 & 0x40) && y < 16) ? 0 : (256u - reg_[8]) & 255;
+	const unsigned fine = bg0 & 7, col0 = bg0 >> 3;
+	uint32_t priList[33 * 2];
+	BgSpan bg = { chunky_, pair_[0], priList };
+	uint8_t *const px = (uint8_t *)&s_line[2];
+	uint8_t *d = px - fine;
+	const BgFn draw = s_bgFn[(0u - fine) & 3];
 
-void IRAM_ATTR VDP::scanlineCheck(int y) {
-	if (y >= 192) vscroll_ = reg_[9];
-
-	if (y <= 192) {
-		if (linecnt_ == 0) {
-			linecnt_ = reg_[10];
-			hint_pending_ = true;
-		} else {
-			linecnt_--;
-		}
-	} else {
-		linecnt_ = reg_[10];
-	}
-	if (y == 192) {
-		status_ |= 0x80;
-		vint_pending_ = true;
-	}
-}
-
-void IRAM_ATTR VDP::transferFrameToDisplay() {
-}
-
-inline uint32_t VDP::expand_bits_to_color(uint8_t nibble, uint8_t color) {
-	uint32_t res = 0;
-	if (nibble & 0x08) res |= (uint32_t)color;
-	if (nibble & 0x04) res |= (uint32_t)color << 8;
-	if (nibble & 0x02) res |= (uint32_t)color << 16;
-	if (nibble & 0x01) res |= (uint32_t)color << 24;
-	return res;
-}
-
-inline uint32_t VDP::expand_mag_bits_to_color(uint8_t two_bits, uint8_t color) {
-	uint32_t res = 0;
-	if (two_bits & 0x02) {
-		res |= (uint32_t)color;
-		res |= (uint32_t)color << 8;
-	}
-	if (two_bits & 0x01) {
-		res |= (uint32_t)color << 16;
-		res |= (uint32_t)color << 24;
-	}
-	return res;
-}
-
-IRAM_ATTR void VDP::tms9918a_render_slice(int y, uint8_t *sprat, uint16_t bits, unsigned int width) {
-	int x = sprat[1];
-	if (sprat[3] & 0x80) x -= 32;
-
-	int mag = reg_[1] & 0x01;
-	int real_width = mag ? (width << 1) : width;
-	uint8_t foreground = cram[sprat[3] & 0x0F];
-
-	if (width == 8) bits &= 0xFF00;
-	uint8_t *out = &active_raster[256 * y];
-
-	if (!mag) {
-		for (int i = 0; i < (int)width; i += 4) {
-			int target_x = x + i;
-			uint8_t nibble = (uint8_t)((bits >> (12 - i)) & 0x0F);
-			if (nibble == 0) continue;
-
-			if (target_x >= 0 && target_x <= 252) {
-				if (nibble == 0x0F) {
-					out[target_x + 0] = foreground;
-					out[target_x + 1] = foreground;
-					out[target_x + 2] = foreground;
-					out[target_x + 3] = foreground;
-				} else {
-					for (int b = 0; b < 4; b++) {
-						if ((nibble >> (3 - b)) & 1) out[target_x + b] = foreground;
-					}
-				}
-			} else {
-				for (int b = 0; b < 4; b++) {
-					if ((nibble >> (3 - b)) & 1) {
-						int tx = target_x + b;
-						if (tx >= 0 && tx < 256) out[tx] = foreground;
-					}
-				}
-			}
-		}
-	} else {
-		for (int i = 0; i < (int)width; i += 2) {
-			int target_x = x + (i * 2);
-			uint8_t two_bits = (uint8_t)((bits >> (14 - i)) & 0x03);
-
-			if (two_bits == 0) continue;
-			if (target_x >= 0 && target_x <= (256 - 4)) {
-
-				if (two_bits == 0x03) {
-					uint8_t *p = out + target_x;
-					p[0] = foreground;
-					p[1] = foreground;
-					p[2] = foreground;
-					p[3] = foreground;
-				} else {
-					for (int b = 0; b < 2; b++) {
-						if ((two_bits >> (1 - b)) & 1) {
-							int tx = target_x + (b * 2);
-							out[tx] = foreground;
-							out[tx + 1] = foreground;
-						}
-					}
-				}
-			} else {
-				for (int b = 0; b < 2; b++) {
-					if ((two_bits >> (1 - b)) & 1) {
-						int tx = target_x + (b * 2);
-						if (tx >= 0 && tx < 256) out[tx] = foreground;
-						if (tx + 1 >= 0 && tx + 1 < 256) out[tx + 1] = foreground;
-					}
-				}
-			}
-		}
-	}
-}
-
-static inline __attribute__((always_inline)) uint16_t tmsSpriteBits(const uint8_t *reg, int y, const uint8_t *sprat, const uint8_t *spdat) {
-	int row = *sprat;
-	if (row > 0xE0)
-		row -= 0x100;
-	row += 1;
-	row = y - row;
-	if (reg[1] & 0x01)
-		row >>= 1;
-	if ((reg[1] & 0x02) == 0)
-		return (uint16_t)(spdat[row] << 8);
-	return (uint16_t)((spdat[row] << 8) | spdat[row + 16]);
-}
-
-static inline __attribute__((always_inline)) uint32_t tmsSpriteMask(uint16_t bits, int mag) {
-	uint32_t b = bits;
-	if (!mag) return b << 16;
-	b = (b | (b << 8)) & 0x00FF00FFu;
-	b = (b | (b << 4)) & 0x0F0F0F0Fu;
-	b = (b | (b << 2)) & 0x33333333u;
-	b = (b | (b << 1)) & 0x55555555u;
-	return b | (b << 1);
-}
-
-IRAM_ATTR void VDP::tms9918a_render_sprite(int y, uint8_t *sprat, uint8_t *spdat) {
-	unsigned int width = (reg_[1] & 0x02) ? 16 : 8;
-	tms9918a_render_slice(y, sprat, tmsSpriteBits(reg_, y, sprat, spdat), width);
-}
-
-void VDP::prepare_sprites() {
-	memset(sprite_line_count, 0, 192);
-	uint8_t *sprat = vram + ((reg_[5] & 0x7F) << 7);
-	int spheight = reg_[1] & 0x02 ? 16 : 8;
-	int mag = reg_[1] & 0x01;
-	if (mag) spheight <<= 1;
-
-	for (int i = 0; i < 32; i++) {
-		int ypos = sprat[i * 4];
-		if (ypos == 0xD0) break;
-		if (ypos > 0xE0) ypos -= 256;
-		ypos += 1;
-
-		int start_y = (ypos < 0) ? 0 : ypos;
-		int end_y = (ypos + spheight > 192) ? 192 : ypos + spheight;
-
-		for (int y = start_y; y < end_y; y++) {
-			if (sprite_line_count[y] < 32) {
-				sprite_line_list[y][sprite_line_count[y]++] = i;
-			}
-		}
-	}
-}
-
-IRAM_ATTR void VDP::tms9918a_sprite_line(int y) {
-	uint8_t *sprat_base = vram + ((reg_[5] & 0x7F) << 7);
-	uint8_t *spdat = vram + ((reg_[6] & 0x07) << 11);
-	unsigned int spshft = 3;
-	uint8_t patMask = (reg_[1] & 0x02) ? 0xFC : 0xFF;
-	int count = sprite_line_count[y];
-
-	if (limit_sprites && count > 4) {
-		if (!(status_ & 0x40))
-			status_ = (status_ & 0xA0) | 0x40 | (sprite_line_list[y][4] & 0x1F);
-		count = 4;
+	unsigned ey = (unsigned)y + (vscroll_ >= 224 ? vscroll_ - 224u : vscroll_);
+	if (ey >= 224) ey -= 224;
+	const unsigned rowMask = (reg_[2] & 0x01) ? 0x1F : 0x0F;
+	const uint8_t *const nt = &vram[(reg_[2] & 0x0E) << 10];
+	unsigned tc = 0;
+	const unsigned total = fine ? 33 : 32;
+	unsigned stop = (r0 & 0x80) ? (fine ? 25 : 24) : total;
+	for (;;) {
+		const uint16_t *const line = (const uint16_t *)(const void *)(nt + ((ey >> 3) & rowMask) * 64);
+		do {
+			const unsigned c = (col0 + tc) & 31;
+			unsigned n = 32 - c;
+			if (n > stop - tc) n = stop - tc;
+			d = draw(&bg, line + c, (int)n, (int)(ey & 7), d);
+			tc += n;
+		} while (tc < stop);
+		if (stop == total) break;
+		stop = total;
+		ey = (unsigned)y;
 	}
 
-	if (count > 1 && !(status_ & 0x20)) {
-		uint32_t occ[9] = { 0 };
-		int mag = reg_[1] & 0x01;
-		for (int n = 0; n < count; n++) {
-			const uint8_t *sprat = sprat_base + sprite_line_list[y][n] * 4;
-			uint32_t m = tmsSpriteMask(tmsSpriteBits(reg_, y, sprat, spdat + ((sprat[2] & patMask) << spshft)), mag);
-			int x = sprat[1] - ((sprat[3] & 0x80) ? 32 : 0);
-			if (x < 0) { m = (x <= -32) ? 0 : (m << -x); x = 0; }
-			else if (x > 224) m &= ~(0xFFFFFFFFu >> (256 - x));
-			uint32_t w = (uint32_t)x >> 5, s = (uint32_t)x & 31;
-			uint32_t p0 = m >> s, p1 = s ? m << (32 - s) : 0;
-			if ((p0 & occ[w]) | (p1 & occ[w + 1])) { status_ |= 0x20; break; }
-			occ[w] |= p0; occ[w + 1] |= p1;
-		}
-	}
+	uint32_t m0, m1;
+	if (__builtin_expect(sprDirty_, 0)) {
+		if (sprBuilds_ < 6) { sprBuilds_++; sprDirty_ = false; buildSprites(); m0 = sprMask_[y][0]; m1 = sprMask_[y][1]; }
+		else { uint32_t m[2]; scanSprites(y, m); m0 = m[0]; m1 = m[1]; }
+	} else { m0 = sprMask_[y][0]; m1 = sprMask_[y][1]; }
+	if (m0 | m1) drawSprites(y, m0, m1, px, priList, bg.pri, 0u - fine);
 
-	for (int n = count - 1; n >= 0; n--) {
-		uint8_t i = sprite_line_list[y][n];
-		uint8_t *sprat = sprat_base + (i * 4);
-		uint8_t foreground = sprat[3] & 0x0F;
-		if (foreground == 0) continue;
-
-		tms9918a_render_sprite(y, sprat, spdat + ((sprat[2] & patMask) << spshft));
-	}
+	if (r0 & 0x20) s_line[2] = s_line[3] = sync_;
+	copyRow(row, &s_line[2]);
 }
 
-IRAM_ATTR void VDP::tms9918a_raster_sprites() {
-	for (unsigned int i = 0; i < 192; i++)
-		tms9918a_sprite_line(i);
-}
-
-void IRAM_ATTR VDP::tms9918a_rasterize_g1() {
-	uint8_t *p_base = vram + ((reg_[2] & 0x0F) << 10);
-	uint8_t *pattern = vram + ((reg_[4] & 0x07) << 11);
-	uint8_t *colour = vram + (reg_[3] << 6);
-	uint8_t *out = active_raster;
-	const uint8_t *const cm = cram;
-
-	for (int char_row = 0; char_row < 24; char_row++) {
-		for (int scanline = 0; scanline < 8; scanline++) {
-			uint8_t *p_line = p_base + char_row * 32;
-			for (int x = 0; x < 32; x++) {
-				uint8_t code = *p_line++;
-				uint8_t b = pattern[(code << 3) + scanline];
-				uint8_t c = colour[code >> 3];
-				uint8_t c_arr[2] = { cm[c & 0x0F], cm[c >> 4] };
-
-				*((uint32_t *)out) = c_arr[(b >> 7) & 1] | (c_arr[(b >> 6) & 1] << 8) | (c_arr[(b >> 5) & 1] << 16) | (c_arr[(b >> 4) & 1] << 24);
-				*((uint32_t *)(out + 4)) = c_arr[(b >> 3) & 1] | (c_arr[(b >> 2) & 1] << 8) | (c_arr[(b >> 1) & 1] << 16) | (c_arr[b & 1] << 24);
-				out += 8;
-			}
-		}
-	}
-	tms9918a_raster_sprites();
-}
-
-IRAM_ATTR void VDP::tms9918a_rasterize_g2() {
-	uint8_t *p_base = vram + ((reg_[2] & 0x0F) << 10);
-	uint8_t *pattern0 = vram + ((reg_[4] & 0x04) << 11);
-	uint8_t *colour0 = vram + ((reg_[3] & 0x80) << 6);
-	uint8_t *out = active_raster;
-	const uint8_t *const cm = cram;
-
-	for (int char_row = 0; char_row < 24; char_row++) {
-		uint8_t *pattern = pattern0;
-		uint8_t *colour = colour0;
-
-		if (char_row >= 8 && char_row < 16) {
-			if (reg_[4] & 0x01) pattern += 0x0800;
-			if (reg_[3] & 0x20) colour += 0x0800;
-		} else if (char_row >= 16) {
-			if (reg_[4] & 0x02) pattern += 0x1000;
-			if (reg_[3] & 0x40) colour += 0x1000;
-		}
-
-		for (int scanline = 0; scanline < 8; scanline++) {
-			uint8_t *p_line = p_base + char_row * 32;
-			for (int x = 0; x < 32; x++) {
-				uint8_t code = *p_line++;
-				uint8_t b = pattern[(code << 3) + scanline];
-				uint8_t c = colour[(code << 3) + scanline];
-				uint8_t c_arr[2] = { cm[c & 0x0F], cm[c >> 4] };
-
-				*((uint32_t *)out) = c_arr[(b >> 7) & 1] | (c_arr[(b >> 6) & 1] << 8) | (c_arr[(b >> 5) & 1] << 16) | (c_arr[(b >> 4) & 1] << 24);
-				*((uint32_t *)(out + 4)) = c_arr[(b >> 3) & 1] | (c_arr[(b >> 2) & 1] << 8) | (c_arr[(b >> 1) & 1] << 16) | (c_arr[b & 1] << 24);
-				out += 8;
-			}
-		}
-	}
-	tms9918a_raster_sprites();
-}
-
-void IRAM_ATTR VDP::tms9918a_rasterize_mc() {
-	uint8_t *p_base = vram + ((reg_[2] & 0x0F) << 10);
-	uint8_t *pattern = vram + ((reg_[4] & 0x07) << 11);
-	uint8_t *out = active_raster;
-	const uint8_t *const cm = cram;
-
-	for (int char_row = 0; char_row < 24; char_row++) {
-		for (int scanline = 0; scanline < 8; scanline++) {
-			uint8_t *p_line = p_base + char_row * 32;
-			int block_y = (scanline >> 2) & 1;
-			int pat_offset = (char_row & 3) << 1;
-
-			for (int x = 0; x < 32; x++) {
-				uint8_t code = *p_line++;
-				uint8_t c = pattern[(code << 3) + pat_offset + block_y];
-				uint8_t col0 = cm[c >> 4];
-				uint8_t col1 = cm[c & 0x0F];
-
-				uint32_t p1 = col0 | (col0 << 8) | (col0 << 16) | (col0 << 24);
-				uint32_t p2 = col1 | (col1 << 8) | (col1 << 16) | (col1 << 24);
-				*((uint32_t *)out) = p1;
-				*((uint32_t *)(out + 4)) = p2;
-				out += 8;
-			}
-		}
-	}
-	tms9918a_raster_sprites();
-}
-
-void IRAM_ATTR VDP::tms9918a_rasterize_text() {
-	uint8_t *p_base = vram + ((reg_[2] & 0x0F) << 10);
-	uint8_t *pattern = vram + ((reg_[4] & 0x07) << 11);
-	uint8_t *out = active_raster;
-	const uint8_t *const cm = cram;
-	uint8_t bg = cm[reg_[7] & 0x0F];
-	uint8_t fg = cm[reg_[7] >> 4];
-	uint8_t c_arr[2] = { bg, fg };
-	uint32_t bg_block = bg | (bg << 8) | (bg << 16) | (bg << 24);
-
-	for (int char_row = 0; char_row < 24; char_row++) {
-		for (int scanline = 0; scanline < 8; scanline++) {
-			uint8_t *p_line = p_base + char_row * 40;
-
-			*((uint32_t *)out) = bg_block;
-			out += 4;
-			*((uint32_t *)out) = bg_block;
-			out += 4;
-
-			for (int x = 0; x < 40; x++) {
-				uint8_t code = *p_line++;
-				uint8_t b = pattern[(code << 3) + scanline];
-				*out++ = c_arr[(b >> 7) & 1];
-				*out++ = c_arr[(b >> 6) & 1];
-				*out++ = c_arr[(b >> 5) & 1];
-				*out++ = c_arr[(b >> 4) & 1];
-				*out++ = c_arr[(b >> 3) & 1];
-				*out++ = c_arr[(b >> 2) & 1];
-			}
-
-			*((uint32_t *)out) = bg_block;
-			out += 4;
-			*((uint32_t *)out) = bg_block;
-			out += 4;
-		}
-	}
-}
-
-void IRAM_ATTR VDP::tms9918a_rasterize() {
-	prepare_sprites();
-	unsigned int mode = (reg_[1] >> 2) & 0x06;
-	mode |= (reg_[0] & 0x02) >> 1;
-
-	if ((reg_[1] & 0x40) == 0)
-		memset(active_raster, cram[0], 256 * 192);
-	else {
-		switch (mode) {
-			case 0: tms9918a_rasterize_g1(); break;
-			case 1: tms9918a_rasterize_g2(); break;
-			case 2: tms9918a_rasterize_mc(); break;
-			case 4: tms9918a_rasterize_text(); break;
-			default: memset(active_raster, 0, sizeof(active_raster));
-		}
-	}
-	if (reg_[0] & 0x20) {
-		uint8_t bg = cram[reg_[7] & 0x0F];
-		for (int y = 0; y < 192; y++) {
-			memset(&active_raster[y * 256], bg, 8);
-		}
-	}
-	status_ |= 0x80;
-}
-
-void IRAM_ATTR VDP::tms9918a_write(uint8_t addr, uint8_t val) {
-	if ((addr & 1) == 0) {
-		vram[vaddr_ & 0x3FFF] = val;
-		vaddr_ = (vaddr_ + 1) & 0x3FFF;
+void IRAM_ATTR VDP::tmsWrite(uint32_t addr, uint32_t val) {
+	if (addr == 0) {
+		const unsigned a = vaddr_;
+		vram[a] = (uint8_t)val;
+		vaddr_ = (uint16_t)((a + 1) & 0x3FFF);
 		vcmd_ = false;
-	} else {
-		if (!vcmd_) {
-			vlatch_ = val;
-			vcmd_ = true;
-			return;
-		}
-		vcmd_ = false;
-
-		switch (val & 0xC0) {
-			case 0x00:
-				vaddr_ = (((uint16_t)(val & 0x3F)) << 8) | vlatch_;
-				read_mode = 1;
-				rbuf_ = vram[vaddr_ & 0x3FFF];
-				vaddr_ = (vaddr_ + 1) & 0x3FFF;
-				break;
-			case 0x40:
-				vaddr_ = (((uint16_t)(val & 0x3F)) << 8) | vlatch_;
-				read_mode = 0;
-				break;
-			case 0x80:
-				{
-					uint8_t rn = val & 0x07;
-					reg_[rn] = vlatch_;
-				}
-				break;
-		}
+		return;
+	}
+	if (!vcmd_) {
+		vlatch_ = (uint8_t)val;
+		vcmd_ = true;
+		return;
+	}
+	vcmd_ = false;
+	const unsigned a = ((val & 0x3F) << 8) | vlatch_;
+	switch (val & 0xC0) {
+		case 0x00:
+			read_mode = 1;
+			rbuf_ = vram[a];
+			vaddr_ = (uint16_t)((a + 1) & 0x3FFF);
+			break;
+		case 0x40:
+			vaddr_ = (uint16_t)a;
+			read_mode = 0;
+			break;
+		case 0x80:
+			reg_[val & 0x07] = vlatch_;
+			break;
 	}
 }
 
-uint8_t IRAM_ATTR VDP::tms9918a_read(uint8_t addr) {
-	uint8_t r;
-	if ((addr & 1) == 0) {
+uint32_t IRAM_ATTR VDP::tmsRead(uint32_t addr) {
+	uint32_t r;
+	if (addr == 0) {
+		const unsigned a = vaddr_;
 		r = rbuf_;
-		rbuf_ = vram[vaddr_ & 0x3FFF];
-		vaddr_ = (vaddr_ + 1) & 0x3FFF;
+		rbuf_ = vram[a];
+		vaddr_ = (uint16_t)((a + 1) & 0x3FFF);
 	} else {
 		r = status_;
 		status_ = 0;
@@ -771,45 +454,157 @@ uint8_t IRAM_ATTR VDP::tms9918a_read(uint8_t addr) {
 	return r;
 }
 
-void VDP::tms9918a_reset() {
-	memset(reg_, 0, 16);
-	vaddr_ = 0;
-	vcmd_ = false;
-	vlatch_ = 0;
-	read_mode = 0;
-	status_ = 0;
-
-	static const uint8_t tms9918a_fixed_palette[16] = {
-		0x00, 0x00, 0x08, 0x0C, 0x20, 0x30, 0x24, 0x0D,
-		0x28, 0x3C, 0x38, 0x3D, 0x04, 0x35, 0x2A, 0x3F
-	};
-	memcpy(cram, tms9918a_fixed_palette, 16);
-}
-
-int VDP::tms9918a_irq_pending() {
-	if (reg_[1] & 0x20)
-		return status_ & 0x80;
-	return 0;
-}
-
-void IRAM_ATTR VDP::tms9918a_apply_cram() {
-	uint8_t *p = active_raster;
-	const uint8_t *cm = cram;
-	for (int i = 0; i < 256 * 192; i++) {
-		p[i] = cm[p[i] & 0x0F];
+static ALWAYS_INLINE void tmsPrepareSprites(const uint8_t *sat, unsigned r1, uint32_t *mask) {
+	memset(mask, 0, 192 * 4);
+	const int h = ((r1 & 0x02) ? 16 : 8) << (r1 & 1);
+	for (unsigned i = 0; i < 32; i++) {
+		int y = sat[i * 4];
+		if (y == 0xD0) break;
+		if (y > 0xE0) y -= 256;
+		y++;
+		int e = y + h;
+		if (y < 0) y = 0;
+		if (e > 192) e = 192;
+		for (; y < e; y++) mask[y] |= 0x80000000u >> i;
 	}
 }
 
-void IRAM_ATTR VDP::flip_buffer() {
-	visible_raster = active_raster;
-	if (active_raster == rasterbuffer0) {
-		active_raster = rasterbuffer1;
-	} else {
-		active_raster = rasterbuffer0;
+static IRAM_ATTR __attribute__((noinline)) uint8_t tmsSpriteLine(const uint8_t *vram, const uint8_t *reg, uint8_t status, int y, uint32_t m, uint32_t *line, const uint32_t *col32) {
+	const uint8_t *const sat = vram + ((reg[5] & 0x7F) << 7);
+	const uint8_t *const gen = vram + ((reg[6] & 0x07) << 11);
+	const unsigned r1 = reg[1], mag = r1 & 1;
+	const bool big = (r1 & 2) != 0;
+	uint32_t dots[4];
+	uint16_t xs[4];
+	uint8_t cs[4];
+	int n = 0;
+	while (m) {
+		const unsigned i = (unsigned)__builtin_clz(m);
+		m &= ~(0x80000000u >> i);
+		if (n == 4) {
+			if (!(status & 0x40)) status = (uint8_t)((status & 0xA0) | 0x40 | i);
+			break;
+		}
+		const uint8_t *const a = sat + i * 4;
+		int row = a[0];
+		if (row > 0xE0) row -= 0x100;
+		row = (y - row - 1) >> mag;
+		const uint8_t *const p = gen + (big ? a[2] & 0xFC : a[2]) * 8 + row;
+		uint32_t b = big ? (uint32_t)((p[0] << 8) | p[16]) : (uint32_t)(p[0] << 8);
+		if (!mag) b <<= 16;
+		else {
+			b = (b | (b << 8)) & 0x00FF00FFu;
+			b = (b | (b << 4)) & 0x0F0F0F0Fu;
+			b = (b | (b << 2)) & 0x33333333u;
+			b = (b | (b << 1)) & 0x55555555u;
+			b |= b << 1;
+		}
+		int x = a[1] - ((a[3] & 0x80) ? 32 : 0);
+		if (x < 0) { b = (x <= -32) ? 0 : (b << -x); x = 0; }
+		else if (x > 224) b &= ~(0xFFFFFFFFu >> (256 - x));
+		dots[n] = b;
+		xs[n] = (uint16_t)x;
+		cs[n] = a[3] & 0x0F;
+		n++;
+	}
+	if (n > 1 && !(status & 0x20)) {
+		uint32_t occ[9] = { 0 };
+		for (int k = 0; k < n; k++) {
+			const unsigned w = xs[k] >> 5, s = xs[k] & 31;
+			const uint32_t p0 = dots[k] >> s, p1 = s ? dots[k] << (32 - s) : 0;
+			if ((p0 & occ[w]) | (p1 & occ[w + 1])) { status |= 0x20; break; }
+			occ[w] |= p0;
+			occ[w + 1] |= p1;
+		}
+	}
+	while (--n >= 0) {
+		uint32_t b = dots[n];
+		if (!cs[n] || !b) continue;
+		const uint32_t c = col32[cs[n]];
+		uint32_t *d = line + (xs[n] >> 2);
+		const unsigned s = xs[n] & 3;
+		if (s) {
+			const uint32_t e = s_nibMask[b >> (28 + s)];
+			*d = (*d & ~e) | (c & e);
+			d++;
+			b <<= 4 - s;
+		}
+		for (; b; b <<= 4, d++) {
+			const uint32_t e = s_nibMask[b >> 28];
+			*d = (*d & ~e) | (c & e);
+		}
+	}
+	return status;
+}
+
+void IRAM_ATTR __attribute__((noinline)) VDP::tmsRenderFrame() {
+	const unsigned r0 = reg_[0], r1 = reg_[1];
+	status_ |= 0x80;
+	uint32_t col32[16];
+	for (int i = 0; i < 16; i++) col32[i] = sync_ | (cram[i] & 0x3F) * 0x01010101u;
+	const unsigned mode = ((r1 >> 2) & 0x06) | ((r0 & 0x02) >> 1);
+	const uint32_t back = col32[reg_[7] & 0x0F];
+	col32[0] = back;
+	if (!(r1 & 0x40)) {
+		for (int y = 0; y < 192; y++) fillRow((uint32_t *)(void *)rows_[y], back);
+		return;
+	}
+	if (mode != 0 && mode != 1 && mode != 2 && mode != 4) return;
+	uint32_t *const mask = &sprMask_[0][0];
+	tmsPrepareSprites(vram + ((reg_[5] & 0x7F) << 7), r1, mask);
+	uint32_t *const line = &s_line[2];
+	const uint8_t *const names = vram + ((reg_[2] & 0x0F) << 10);
+	for (int y = 0; y < 192; y++) {
+		const int cr = y >> 3, sl = y & 7;
+		uint32_t *d = line;
+		if (mode <= 1) {
+			const uint8_t *np = names + cr * 32, *pat, *colr;
+			int csh;
+			if (mode == 0) {
+				pat = vram + ((reg_[4] & 0x07) << 11) + sl;
+				colr = vram + (reg_[3] << 6);
+				csh = 3;
+			} else {
+				pat = vram + ((reg_[4] & 0x04) << 11) + sl;
+				colr = vram + ((reg_[3] & 0x80) << 6) + sl;
+				if (cr >= 16) { if (reg_[4] & 0x02) pat += 0x1000; if (reg_[3] & 0x40) colr += 0x1000; }
+				else if (cr >= 8) { if (reg_[4] & 0x01) pat += 0x0800; if (reg_[3] & 0x20) colr += 0x0800; }
+				csh = 0;
+			}
+			for (int x = 0; x < 32; x++, d += 2) {
+				const unsigned code = *np++;
+				const unsigned b = pat[code << 3], c = csh ? colr[code >> 3] : colr[code << 3];
+				const uint32_t bg = col32[c & 15], t = col32[c >> 4] ^ bg;
+				d[0] = bg ^ (t & s_nibMask[b >> 4]);
+				d[1] = bg ^ (t & s_nibMask[b & 15]);
+			}
+		} else if (mode == 2) {
+			const uint8_t *np = names + cr * 32, *const pat = vram + ((reg_[4] & 0x07) << 11) + ((cr & 3) << 1) + (sl >> 2);
+			for (int x = 0; x < 32; x++, d += 2) {
+				const unsigned c = pat[*np++ << 3];
+				d[0] = col32[c >> 4];
+				d[1] = col32[c & 15];
+			}
+		} else {
+			const uint8_t *np = names + cr * 40, *const pat = vram + ((reg_[4] & 0x07) << 11) + sl;
+			const uint32_t t = col32[reg_[7] >> 4] ^ back;
+			d[0] = d[1] = back;
+			d += 2;
+			for (int x = 0; x < 20; x++, d += 3, np += 2) {
+				const unsigned b = ((pat[np[0] << 3] & 0xFC) << 4) | (pat[np[1] << 3] >> 2);
+				d[0] = back ^ (t & s_nibMask[b >> 8]);
+				d[1] = back ^ (t & s_nibMask[(b >> 4) & 15]);
+				d[2] = back ^ (t & s_nibMask[b & 15]);
+			}
+			d[0] = d[1] = back;
+		}
+		if (mask[y] && mode != 4) status_ = tmsSpriteLine(vram, reg_, status_, y, mask[y], line, col32);
+		if (r0 & 0x20) line[0] = line[1] = back;
+		copyRow((uint32_t *)(void *)rows_[y], line);
 	}
 }
 
-void VDP::saveState(VDPState& s) const {
+void VDP::saveState(VDPState &s) const {
 	memcpy(s.vram,  vram,  16384);
 	memcpy(s.reg,   reg_,  16);
 	memcpy(s.cram,  cram,  32);
@@ -825,13 +620,12 @@ void VDP::saveState(VDPState& s) const {
 	s.read_mode    = read_mode;
 }
 
-void VDP::loadState(const VDPState& s) {
+void VDP::loadState(const VDPState &s) {
 	memcpy(vram,   s.vram,  16384);
 	memcpy(reg_,   s.reg,   16);
 	memcpy(cram,   s.cram,  32);
-	memcpy(cramRGB, s.cram, 32);
-	vaddr_        = s.vaddr;
-	vcode_        = s.vcode;
+	vaddr_        = s.vaddr & 0x3FFF;
+	vcode_        = s.vcode & 3;
 	vlatch_       = s.vlatch;
 	vcmd_         = s.vcmd;
 	rbuf_         = s.rbuf;
@@ -841,4 +635,5 @@ void VDP::loadState(const VDPState& s) {
 	vint_pending_ = s.vint_pending;
 	hint_pending_ = s.hint_pending;
 	read_mode     = s.read_mode;
+	rebuildAll();
 }

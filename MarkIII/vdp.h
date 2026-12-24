@@ -1,6 +1,8 @@
+// ============================================================================
+//  vdp.h - Mark III / Master System の VDP(MODE4 と、SG-1000 の TMS9918A のモード)
+// ============================================================================
 #pragma once
-#include <Arduino.h>
-#include <fabgl.h>
+#include <stdint.h>
 
 #define SCREEN_W 256
 #define SCREEN_H 192
@@ -23,65 +25,39 @@ struct VDPState {
 
 class VDP {
 public:
-    VDP(uint8_t* vram_buf, uint8_t* cram_buf, uint8_t* cramRGB_buf, uint8_t* reg_buf);
+    void init(uint8_t **rows, uint8_t syncBits);
     void reset();
 
-    void writeData(uint8_t v);
-    uint8_t readData();
-    void writeControl(uint8_t v);
-    uint8_t readControl();
-
-    void saveState(VDPState& s) const;
-    void loadState(const VDPState& s);
-
-    void renderSingleLine(int y);
-    void scanlineCheck(int y);
-    void setDirectOutput(uint8_t **rows, uint8_t syncBits);
-
-    void transferFrameToDisplay();
-
-    bool     vint_pending_;
-    bool     hint_pending_;
-    bool     irqPending() const {
+    void     writeData(uint32_t v);
+    uint32_t readData();
+    void     writeControl(uint32_t v);
+    uint32_t readControl();
+    void     renderLine(int y);
+    inline __attribute__((always_inline)) void lineEnd(int y) {
+        if (y >= 192) vscroll_ = reg_[9];
+        if (y <= 192) {
+            if (linecnt_ == 0) { linecnt_ = reg_[10]; hint_pending_ = true; }
+            else linecnt_--;
+        } else {
+            linecnt_ = reg_[10];
+        }
+        if (y == 192) { status_ |= 0x80; vint_pending_ = true; }
+    }
+    bool irqPending() const {
         return (vint_pending_ && (reg_[1] & 0x20))
             || (hint_pending_ && (reg_[0] & 0x10));
     }
 
-    inline uint32_t expand_bits_to_color(uint8_t nibble, uint8_t color);
-    inline uint32_t expand_mag_bits_to_color(uint8_t two_bits, uint8_t color);
-    void tms9918a_render_slice(int y, uint8_t *sprat, uint16_t bits, unsigned int width);
-    void tms9918a_render_sprite(int y, uint8_t *sprat, uint8_t *spdat);
-    void prepare_sprites();
-    void tms9918a_sprite_line(int y);
-    void tms9918a_raster_sprites();
-    void tms9918a_rasterize_g1();
-    void tms9918a_rasterize_g2();
-    void tms9918a_rasterize_mc();
-    void tms9918a_rasterize_text();
+    void     tmsWrite(uint32_t addr, uint32_t v);
+    uint32_t tmsRead(uint32_t addr);
+    void     tmsRenderFrame();
+    bool     tmsIrqPending() const { return (reg_[1] & 0x20) && (status_ & 0x80); }
 
-    uint8_t tms9918a_read(uint8_t addr);
-    void tms9918a_rasterize();
-    void tms9918a_write(uint8_t addr, uint8_t val);
-    void tms9918a_reset();
-    int tms9918a_irq_pending();
-    void tms9918a_apply_cram();
-    void flip_buffer();
+    void saveState(VDPState &s) const;
+    void loadState(const VDPState &s);
 
-    uint8_t  rasterbuffer0[SCREEN_W * SCREEN_H] __attribute__((aligned(4)));
-    uint8_t  rasterbuffer1[SCREEN_W * SCREEN_H] __attribute__((aligned(4)));
-    uint8_t* active_raster;
-    uint8_t* visible_raster;
-
-    uint8_t* vram;
-    uint8_t* cram;
-    uint8_t* cramRGB;
-    uint8_t* reg_;
-    uint8_t  sprite_line_count[192];
-    uint8_t  sprite_line_list[192][32];
-    bool     limit_sprites = true;
-    uint16_t memmask = 0x3FFF;
-    uint8_t  read_mode;
-
+    uint8_t  reg_[16];
+    uint8_t  cram[32];
     uint16_t vaddr_;
     uint8_t  vcode_;
     uint8_t  vlatch_;
@@ -90,19 +66,27 @@ public:
     uint8_t  linecnt_;
     uint8_t  status_;
     uint8_t  vscroll_;
+    uint8_t  read_mode;
+    bool     vint_pending_;
+    bool     hint_pending_;
+    bool     noSpriteLimit;
 
 private:
-    void renderLine(int y, uint8_t* line_buf);
-    int  renderLineScratch(int y);
-    int  renderBG(int y, uint8_t* px, uint8_t* bginfo);
-    void renderSprites(int y, uint8_t* px, uint8_t* bginfo);
+    bool     sprDirty_;
+    uint8_t  sprBuilds_;
+    uint16_t sat_;
+    uint32_t sync_;
+    uint8_t **rows_;
+    uint16_t pair_[2][256];
+    uint32_t sprMask_[192][2];
+public:
+    uint8_t  vram[16384] __attribute__((aligned(4)));
+private:
+    uint32_t chunky_[4096];
 
-    uint16_t ntBase() const { return (reg_[2] & 0x0E) << 10; }
-    uint16_t satBase() const { return (reg_[5] & 0x7E) << 7; }
-    uint16_t sprBase() const { return (reg_[6] & 0x04) << 11; }
-
-    void setCRAM(uint8_t addr, uint8_t val) {
-        cram[addr & 0x1F] = val;
-        cramRGB[addr & 0x1F] = val;
-    }
+    void setCram(unsigned i, uint32_t v);
+    void rebuildAll();
+    void buildSprites();
+    void scanSprites(int y, uint32_t *m) const;
+    void drawSprites(int y, uint32_t m0, uint32_t m1, uint8_t *px, const uint32_t *pri, const uint32_t *priEnd, unsigned fine);
 };
